@@ -1361,7 +1361,6 @@ impl PicaCache {
                 continue;
             }
             self.active_draw_indices.push(idx);
-            self.dynamic_draw_indices.push(idx);
             if is_dynamic_draw[idx]
                 || is_moving_draw[idx]
                 || world.draws[idx].skybox
