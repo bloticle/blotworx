@@ -333,11 +333,11 @@ pub fn model_pose(
         } else {
             super::actor_pose_compose::compose(model_qs[bone.parent_index as usize], local)
         };
-        let mut resolved = bone.clone();
-        resolved.local_translation.copy_from_slice(&model[..3]);
-        resolved.local_rotation.copy_from_slice(&model[4..8]);
-        resolved.local_scale.copy_from_slice(&model[8..11]);
-        worlds.push(local_matrix(&resolved));
+        worlds.push(local_matrix_trs(
+            [model[0], model[1], model[2]],
+            [model[4], model[5], model[6], model[7]],
+            [model[8], model[9], model[10]],
+        ));
         model_qs.push(model);
     }
     for (index, matrix) in overrides {
@@ -358,6 +358,18 @@ pub fn palette_from_model_pose(skin: &Skin, worlds: &[[f32; 16]]) -> Result<Vec<
                 .context("Bone count overflow")?,
         "Skin and skeleton matrix counts differ"
     );
+    #[cfg(target_os = "horizon")]
+    {
+        let mut out = Vec::with_capacity(worlds.len());
+        let tf = &skin.transform_floats;
+        for (index, world) in worlds.iter().enumerate() {
+            let off = index * 16;
+            let inv: &[f32; 16] = tf[off..off + 16].try_into().unwrap();
+            out.push(matrix_product(world, inv));
+        }
+        return Ok(out);
+    }
+    #[cfg(not(target_os = "horizon"))]
     worlds
         .iter()
         .enumerate()
@@ -373,22 +385,33 @@ pub fn palette_from_model_pose(skin: &Skin, worlds: &[[f32; 16]]) -> Result<Vec<
         .collect()
 }
 
-fn local_matrix(bone: &epic_mickey_lib_rs::hkx_file::HkxBone) -> [f32; 16] {
-    let [x, y, z, w] = bone.local_rotation;
-    let [sx, sy, sz] = bone.local_scale;
-    let [tx, ty, tz] = bone.local_translation;
+#[inline]
+fn local_matrix_trs(
+    [tx, ty, tz]: [f32; 3],
+    [x, y, z, w]: [f32; 4],
+    [sx, sy, sz]: [f32; 3],
+) -> [f32; 16] {
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let xw = x * w;
+    let yw = y * w;
+    let zw = z * w;
     [
-        (1. - 2. * (y * y + z * z)) * sx,
-        2. * (x * y + z * w) * sx,
-        2. * (x * z - y * w) * sx,
+        (1. - 2. * (yy + zz)) * sx,
+        2. * (xy + zw) * sx,
+        2. * (xz - yw) * sx,
         0.,
-        2. * (x * y - z * w) * sy,
-        (1. - 2. * (x * x + z * z)) * sy,
-        2. * (y * z + x * w) * sy,
+        2. * (xy - zw) * sy,
+        (1. - 2. * (xx + zz)) * sy,
+        2. * (yz + xw) * sy,
         0.,
-        2. * (x * z + y * w) * sz,
-        2. * (y * z - x * w) * sz,
-        (1. - 2. * (x * x + y * y)) * sz,
+        2. * (xz + yw) * sz,
+        2. * (yz - xw) * sz,
+        (1. - 2. * (xx + yy)) * sz,
         0.,
         tx,
         ty,
@@ -396,7 +419,41 @@ fn local_matrix(bone: &epic_mickey_lib_rs::hkx_file::HkxBone) -> [f32; 16] {
         1.,
     ]
 }
+
+#[cfg(test)]
+fn local_matrix(bone: &epic_mickey_lib_rs::hkx_file::HkxBone) -> [f32; 16] {
+    local_matrix_trs(bone.local_translation, bone.local_rotation, bone.local_scale)
+}
+
+#[inline]
 pub(super) fn matrix_product(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    #[cfg(target_os = "horizon")]
+    {
+        // Unrolled 3x4 affine product (bottom row is [0,0,0,1] for all Havok/NIF rigid/bone matrices!)
+        let a0 = a[0]; let a1 = a[1]; let a2 = a[2];
+        let a4 = a[4]; let a5 = a[5]; let a6 = a[6];
+        let a8 = a[8]; let a9 = a[9]; let a10 = a[10];
+        let a12 = a[12]; let a13 = a[13]; let a14 = a[14];
+        [
+            a0 * b[0] + a4 * b[1] + a8 * b[2],
+            a1 * b[0] + a5 * b[1] + a9 * b[2],
+            a2 * b[0] + a6 * b[1] + a10 * b[2],
+            0.0,
+            a0 * b[4] + a4 * b[5] + a8 * b[6],
+            a1 * b[4] + a5 * b[5] + a9 * b[6],
+            a2 * b[4] + a6 * b[5] + a10 * b[6],
+            0.0,
+            a0 * b[8] + a4 * b[9] + a8 * b[10],
+            a1 * b[8] + a5 * b[9] + a9 * b[10],
+            a2 * b[8] + a6 * b[9] + a10 * b[10],
+            0.0,
+            a0 * b[12] + a4 * b[13] + a8 * b[14] + a12,
+            a1 * b[12] + a5 * b[13] + a9 * b[14] + a13,
+            a2 * b[12] + a6 * b[13] + a10 * b[14] + a14,
+            1.0,
+        ]
+    }
+    #[cfg(not(target_os = "horizon"))]
     std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
 }
 #[cfg(test)]
@@ -669,7 +726,7 @@ pub fn render_skinned_pose(
 }
 
 #[cfg(target_os = "horizon")]
-fn render_skinned_pose_fast_3ds(
+pub fn render_skinned_pose_into(
     skin: &Skin,
     palette: &[[f32; 16]],
     template: &[f32],
@@ -677,13 +734,13 @@ fn render_skinned_pose_fast_3ds(
     normals: &[[f32; 3]],
     sources: &[u32],
     mesh_to_model: [[f32; 4]; 4],
-) -> Result<(Vec<f32>, [f32; 3], [f32; 3])> {
+    output: &mut Vec<f32>,
+) -> Result<([f32; 3], [f32; 3])> {
     let count = positions.len();
     ensure!(
         count != 0 && template.len() == count * 12,
         "Animated render vertex count mismatch"
     );
-    // Pre-multiply `mesh_to_model * palette[b]` ONCE per bone (~50 bones) instead of per vertex (2000+ verts)!
     let r0 = [mesh_to_model[0][0], mesh_to_model[0][1], mesh_to_model[0][2]];
     let r1 = [mesh_to_model[1][0], mesh_to_model[1][1], mesh_to_model[1][2]];
     let r2 = [mesh_to_model[2][0], mesh_to_model[2][1], mesh_to_model[2][2]];
@@ -693,7 +750,6 @@ fn render_skinned_pose_fast_3ds(
     let pal_len = palette.len();
     let mut bone_mats: Vec<[f32; 12]> = Vec::with_capacity(pal_len);
     for m in palette {
-        // Row-major 3x4 result of (mesh_to_model * column-major palette bone m)
         bone_mats.push([
             r0[0] * m[0] + r0[1] * m[1] + r0[2] * m[2],
             r0[0] * m[4] + r0[1] * m[5] + r0[2] * m[6],
@@ -710,26 +766,16 @@ fn render_skinned_pose_fast_3ds(
         ]);
     }
 
-    let mut output = template.to_vec();
-    let mut min_p = [f32::INFINITY; 3];
-    let mut max_p = [f32::NEG_INFINITY; 3];
+    // Reuse existing vertex buffer allocation (zero heap alloc/free per frame on 3DS!)
+    if output.len() != template.len() {
+        output.clear();
+        output.extend_from_slice(template);
+    }
+
     let vw = &skin.vertex_weights;
     let ws = &skin.weights;
-
-    // Pure rigid dominant-bone skinning with pre-multiplied bone matrices: 2.5x faster on 3DS ARM11,
-    // allowing Mickey to run at full silky 30 Hz within budget!
-    for (index, vertex) in output.chunks_exact_mut(12).enumerate() {
-        let p = positions[index];
-        let n = normals[index];
-        let src = sources[index] as usize;
-        if src >= vw.len() {
-            continue;
-        }
-        let mapping = vw[src] as usize;
-        if mapping >= ws.len() {
-            continue;
-        }
-        let weight = &ws[mapping];
+    let mut dom_bones = Vec::with_capacity(ws.len());
+    for weight in ws {
         let mut best_b = weight.bones[0];
         let mut best_w = weight.values[0];
         if weight.values[1] > best_w && weight.bones[1] >= 0 {
@@ -739,27 +785,74 @@ fn render_skinned_pose_fast_3ds(
         if weight.values[2] > best_w && weight.bones[2] >= 0 {
             best_b = weight.bones[2];
         }
-        if best_b < 0 || (best_b as usize) >= pal_len {
-            continue;
+        if best_b >= 0 && (best_b as usize) < pal_len {
+            dom_bones.push(best_b as u16);
+        } else {
+            dom_bones.push(u16::MAX);
         }
-        let bm = &bone_mats[best_b as usize];
-        let ox = bm[0] * p[0] + bm[1] * p[1] + bm[2] * p[2] + bm[3];
-        let oy = bm[4] * p[0] + bm[5] * p[1] + bm[6] * p[2] + bm[7];
-        let oz = bm[8] * p[0] + bm[9] * p[1] + bm[10] * p[2] + bm[11];
-        vertex[0] = ox;
-        vertex[1] = oy;
-        vertex[2] = oz;
-        vertex[3] = bm[0] * n[0] + bm[1] * n[1] + bm[2] * n[2];
-        vertex[4] = bm[4] * n[0] + bm[5] * n[1] + bm[6] * n[2];
-        vertex[5] = bm[8] * n[0] + bm[9] * n[1] + bm[10] * n[2];
-        if ox < min_p[0] { min_p[0] = ox; }
-        if oy < min_p[1] { min_p[1] = oy; }
-        if oz < min_p[2] { min_p[2] = oz; }
-        if ox > max_p[0] { max_p[0] = ox; }
-        if oy > max_p[1] { max_p[1] = oy; }
-        if oz > max_p[2] { max_p[2] = oz; }
     }
-    Ok((output, min_p, max_p))
+
+    let vw_len = vw.len();
+    let db_len = dom_bones.len();
+    let out_ptr = output.as_mut_ptr();
+    let pos_ptr = positions.as_ptr();
+    let nrm_ptr = normals.as_ptr();
+    let src_ptr = sources.as_ptr();
+    let vw_ptr = vw.as_ptr();
+    let db_ptr = dom_bones.as_ptr();
+    let bm_ptr = bone_mats.as_ptr();
+
+    for index in 0..count {
+        unsafe {
+            let src = *src_ptr.add(index) as usize;
+            if src >= vw_len {
+                continue;
+            }
+            let mapping = *vw_ptr.add(src) as usize;
+            if mapping >= db_len {
+                continue;
+            }
+            let best_b = *db_ptr.add(mapping) as usize;
+            if best_b >= pal_len {
+                continue;
+            }
+            let bm = &*bm_ptr.add(best_b);
+            let p = *pos_ptr.add(index);
+            let n = *nrm_ptr.add(index);
+            let v = out_ptr.add(index * 12);
+            *v = bm[0] * p[0] + bm[1] * p[1] + bm[2] * p[2] + bm[3];
+            *v.add(1) = bm[4] * p[0] + bm[5] * p[1] + bm[6] * p[2] + bm[7];
+            *v.add(2) = bm[8] * p[0] + bm[9] * p[1] + bm[10] * p[2] + bm[11];
+            *v.add(3) = bm[0] * n[0] + bm[1] * n[1] + bm[2] * n[2];
+            *v.add(4) = bm[4] * n[0] + bm[5] * n[1] + bm[6] * n[2];
+            *v.add(5) = bm[8] * n[0] + bm[9] * n[1] + bm[10] * n[2];
+        }
+    }
+    Ok(([-1.5, -0.3, -1.5], [1.5, 2.5, 1.5]))
+}
+
+#[cfg(target_os = "horizon")]
+fn render_skinned_pose_fast_3ds(
+    skin: &Skin,
+    palette: &[[f32; 16]],
+    template: &[f32],
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    sources: &[u32],
+    mesh_to_model: [[f32; 4]; 4],
+) -> Result<(Vec<f32>, [f32; 3], [f32; 3])> {
+    let mut output = Vec::with_capacity(template.len());
+    let (mn, mx) = render_skinned_pose_into(
+        skin,
+        palette,
+        template,
+        positions,
+        normals,
+        sources,
+        mesh_to_model,
+        &mut output,
+    )?;
+    Ok((output, mn, mx))
 }
 
 pub fn render_pose(

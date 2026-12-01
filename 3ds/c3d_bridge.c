@@ -124,10 +124,11 @@ static uint32_t clamp_pow2_dim(uint32_t v, uint32_t max_dim) {
     return 256;
 }
 
-static void colmajor_to_c3d_mtx(C3D_Mtx* out, const float* m) {
-    for (int row = 0; row < 4; ++row) {
-        out->r[row] = FVec4_New(m[0 * 4 + row], m[1 * 4 + row], m[2 * 4 + row], m[3 * 4 + row]);
-    }
+static inline void colmajor_to_c3d_mtx(C3D_Mtx* out, const float* m) {
+    out->r[0] = FVec4_New(m[0], m[4], m[8],  m[12]);
+    out->r[1] = FVec4_New(m[1], m[5], m[9],  m[13]);
+    out->r[2] = FVec4_New(m[2], m[6], m[10], m[14]);
+    out->r[3] = FVec4_New(m[3], m[7], m[11], m[15]);
 }
 
 static void bind_tex_handle(uint32_t tex_handle) {

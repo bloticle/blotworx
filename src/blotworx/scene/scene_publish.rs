@@ -760,36 +760,69 @@ impl World {
         );
         let mut report = Report::default();
         let mut files = Vec::new();
-        pack(root, "_dynamic.pak", &mut files, &mut report)?;
-        pack(root, "r3mt.pak", &mut files, &mut report)?;
-        let mut existing = files
-            .iter()
-            .map(|file| key(&file.path))
-            .collect::<HashSet<_>>();
-        files.extend(
-            incoming
-                .files
-                .into_iter()
-                .filter(|file| existing.insert(key(&file.path))),
-        );
-        let global = lookup(&files, "Palettes/_Dynamic.bin").context("Global palette missing")?;
-        let global = super::super::scene_loading::parse_scene(&global.path, &global.data)?;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            pack(root, "_dynamic.pak", &mut files, &mut report)?;
+            pack(root, "r3mt.pak", &mut files, &mut report)?;
+            let mut existing = files
+                .iter()
+                .map(|file| key(&file.path))
+                .collect::<HashSet<_>>();
+            files.extend(
+                incoming
+                    .files
+                    .into_iter()
+                    .filter(|file| existing.insert(key(&file.path))),
+            );
+        }
+        #[cfg(target_os = "horizon")]
+        let cached_palettes = {
+            // Avoid loading 40+ MiB of _dynamic.pak + r3mt.pak on top of the live zone during
+            // GV airlock streaming (prevents 3DS OOM crash!). Reuse already-parsed palette_scenes!
+            files = incoming.files;
+            self.named_fx.resource_store().palette_scenes().ok()
+        };
+        #[cfg(not(target_os = "horizon"))]
+        let global = {
+            let global = lookup(&files, "Palettes/_Dynamic.bin").context("Global palette missing")?;
+            super::super::scene_loading::parse_scene(&global.path, &global.data)?
+        };
+        #[cfg(not(target_os = "horizon"))]
+        let global_ref = Some(&global);
+        #[cfg(target_os = "horizon")]
+        let global_ref = cached_palettes.as_ref().and_then(|scenes| {
+            scenes
+                .iter()
+                .find(|(p, _)| p.eq_ignore_ascii_case("Palettes/_Dynamic.bin"))
+                .map(|(_, s)| s)
+        });
+        #[cfg(not(target_os = "horizon"))]
         let sources = material_preview::native_sources(ctx, &files);
+        #[cfg(target_os = "horizon")]
+        let sources = {
+            let _ = ctx;
+            Default::default()
+        };
         let mut batch = scene_import::Batch::default();
         batch.external_player_name=Some(self.entities[self.player_entity].name.clone());
-        batch.textures = self.texture_cache.clone();
-        batch.geometry_cache = self.scene_geometry_cache.clone();
+        batch.textures = std::mem::take(&mut self.texture_cache);
+        batch.geometry_cache = std::mem::take(&mut self.scene_geometry_cache);
         self.scene_collision_cache.seed(&mut batch);
         self.scene_sequence_cache.seed(&mut batch);
-        batch.append_source(
+        let append_res = batch.append_source(
             incoming.path,
             incoming.scene,
             &files,
-            Some(&global),
+            global_ref,
             &sources,
             &mut report,
             None,
-        )?;
+        );
+        self.texture_cache = std::mem::take(&mut batch.textures);
+        if let Err(err) = append_res {
+            self.scene_geometry_cache = batch.geometry_cache;
+            return Err(err);
+        }
         self.publish_entity_batch(root, batch, report, &files, &sources, &published_name, Some(&incoming_archive))
     }
 
@@ -829,7 +862,7 @@ impl World {
         } else {
             super::super::sketch_render::Shaders::default()
         };
-        self.scene_geometry_cache = batch.geometry_cache.clone();
+        self.scene_geometry_cache = std::mem::take(&mut batch.geometry_cache);
         self.scene_collision_cache.capture(&batch);
         self.scene_sequence_cache.capture(&batch);
         let bindings = scene_import::prepare_actor_bindings(

@@ -412,6 +412,12 @@ impl World {
     }
     pub(super) fn advance_scene_particles(&mut self, dt: f32) -> Result<()> {
         self.admit_scene_particles();
+        #[cfg(target_os = "horizon")]
+        let player_pos = self
+            .entities
+            .get(self.player_entity)
+            .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+            .unwrap_or([0.0; 3]);
         let active = self
             .scene_particles
             .live
@@ -422,6 +428,16 @@ impl World {
         for (&entity, instance) in &mut self.scene_particles.live {
             if self.removed_entities.contains(&entity) || !active.contains(&entity) {
                 continue;
+            }
+            #[cfg(target_os = "horizon")]
+            {
+                let t = &self.entities[entity].transform;
+                let dx = t[12] - player_pos[0];
+                let dy = t[13] - player_pos[1];
+                let dz = t[14] - player_pos[2];
+                if dx * dx + dy * dy + dz * dz > 22.0 * 22.0 {
+                    continue;
+                }
             }
             let animated = self.actor_playback.as_ref()
                 .filter(|playback| playback.entity == entity)

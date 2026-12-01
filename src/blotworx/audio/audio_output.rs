@@ -218,12 +218,14 @@ impl HorizonMixer {
                 apply_parameters(&mut source, [])?;
                 // Skip per-sample IIR low-pass filter on 3DS ARM11 for 30 FPS budget
                 source.filter = None;
-                // Cap simultaneous 3DS voices to 3 (prefer keeping streaming music, evict oldest otherwise)
-                if self.sources.len() >= 3 {
+                // Cap simultaneous 3DS voices to 8 so all 4 interactive Wwise music stems + SFX play
+                // cleanly without ever cutting off music or SFX! Evict silent voices first, then oldest SFX.
+                if self.sources.len() >= 8 {
                     let idx = self
                         .sources
                         .iter()
-                        .position(|s| s.reader.is_none())
+                        .position(|s| s.silent)
+                        .or_else(|| self.sources.iter().position(|s| s.reader.is_none()))
                         .unwrap_or(0);
                     let old = self.sources.remove(idx);
                     old.state.finished.store(true, Ordering::Release);

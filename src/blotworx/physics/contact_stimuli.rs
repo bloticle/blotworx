@@ -123,23 +123,54 @@ impl World {
         }
         // Read active rates before querying physics. Disabled emitters neither
         // allocate contacts nor retain another copy of their reflected data.
-        for emitter in 0..self.entities.len() {
-            if self.removed_entities.contains(&emitter)
-                || !self.entities[emitter]
-                    .components
-                    .iter()
-                    .any(|c| c.class_name == "PhysicsStimulusComponent")
-                || !self.entity_scene_active(emitter)
+        #[cfg(target_os = "horizon")]
+        let candidate_emitters: Vec<usize> = {
+            use std::cell::RefCell;
+            thread_local! {
+                static STIM_CACHE: RefCell<(usize, usize, Vec<usize>)> =
+                    RefCell::new((0, 0, Vec::new()));
+            }
+            let ptr = self.entities.as_ptr() as usize;
+            let len = self.entities.len();
+            STIM_CACHE.with(|cell| {
+                let mut c = cell.borrow_mut();
+                if c.0 != ptr || c.1 != len {
+                    c.0 = ptr;
+                    c.1 = len;
+                    c.2.clear();
+                    for (idx, ent) in self.entities.iter().enumerate() {
+                        if ent.components.iter().any(|comp| comp.class_name == "PhysicsStimulusComponent") {
+                            c.2.push(idx);
+                        }
+                    }
+                }
+                c.2.clone()
+            })
+        };
+        #[cfg(not(target_os = "horizon"))]
+        let candidate_emitters = 0..self.entities.len();
+        for emitter in candidate_emitters {
+            if self.removed_entities.contains(&emitter) || !self.entity_scene_active(emitter) {
+                continue;
+            }
+            #[cfg(not(target_os = "horizon"))]
+            if !self.entities[emitter]
+                .components
+                .iter()
+                .any(|c| c.class_name == "PhysicsStimulusComponent")
             {
                 continue;
             }
             #[cfg(target_os = "horizon")]
-            if emitter != self.player_entity {
+            if emitter != self.player_entity
+                && !player_support.is_some_and(|(sup, _)| sup == emitter)
+            {
+                // Generous 80u origin cull (large thinner pools have distant pivots even when Mickey is in them!)
                 let t = &self.entities[emitter].transform;
                 let dx = t[12] - player_pos[0];
                 let dy = t[13] - player_pos[1];
                 let dz = t[14] - player_pos[2];
-                if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 {
+                if dx * dx + dy * dy + dz * dz > 80.0 * 80.0 {
                     continue;
                 }
             }

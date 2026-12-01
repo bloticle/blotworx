@@ -579,11 +579,12 @@ impl World {
                 let dy = runtime.transform[13] - player_pos[1];
                 let dz = runtime.transform[14] - player_pos[2];
                 let dsq = dx * dx + dy * dy + dz * dz;
-                if dsq > 16.0 * 16.0 {
-                    if ((rot_tick as usize + entity) & 7) != 0 {
+                // Keep distant moving platforms & rotators moving smoothly at real speed (5-15 Hz)!
+                if dsq > 18.0 * 18.0 {
+                    if ((rot_tick as usize + entity) % 6) != 3 {
                         continue;
                     }
-                    dt * 8.0
+                    dt * 6.0
                 } else if dsq > 10.0 * 10.0 {
                     if ((rot_tick as usize + entity) & 3) != 0 {
                         continue;
@@ -707,17 +708,15 @@ impl World {
                 let dy = t[13] - player_pos[1];
                 let dz = t[14] - player_pos[2];
                 let dsq = dx * dx + dy * dy + dz * dz;
-                if dsq > 18.0 * 18.0 {
-                    if ((kf_tick as usize + entity_index) & 7) != 0 {
-                        continue;
-                    }
-                    dt * 8.0
-                } else {
-                    if ((kf_tick as usize + entity_index) & 1) != 0 {
-                        continue;
-                    }
-                    dt * 2.0
+                // Only wake Box3D keyframe bodies within 6.5u of Mickey (distant decorative spinning gears
+                // still rotate visually without waking 40+ Box3D bodies every frame in GV Zone A!).
+                if dsq > 6.5 * 6.5 {
+                    continue;
                 }
+                if ((kf_tick as usize + entity_index) & 1) != 0 {
+                    continue;
+                }
+                dt * 2.0
             };
             #[cfg(not(target_os = "horizon"))]
             let kf_dt = dt;

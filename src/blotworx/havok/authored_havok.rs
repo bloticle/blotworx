@@ -1322,11 +1322,11 @@ impl Runtime {
                 let dy = runtime.transform[13] - player_pos[1];
                 let dz = runtime.transform[14] - player_pos[2];
                 let dist_sq = dx * dx + dy * dy + dz * dz;
-                // Smooth locked 15 Hz for nearby NPCs (<=6.5u), 7.5 Hz at 6.5..12u, skip >12u
-                if dist_sq > 12.0 * 12.0 {
+                // Smooth locked 15 Hz for nearby NPCs (<=6u), 5 Hz at 6..10u, skip >10u
+                if dist_sq > 10.0 * 10.0 {
                     true
-                } else if dist_sq > 6.5 * 6.5 {
-                    ((frame_parity as usize + entity) & 3) != 0
+                } else if dist_sq > 6.0 * 6.0 {
+                    ((frame_parity as usize + entity) % 6) != 3
                 } else {
                     ((frame_parity as usize + entity) & 1) != 0
                 }

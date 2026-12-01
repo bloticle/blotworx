@@ -131,6 +131,13 @@ pub struct LevelEntry {
     pub region: &'static str,
 }
 
+#[derive(Clone, Debug)]
+pub struct LevelItem {
+    pub path: String,
+    pub name: String,
+    pub region: String,
+}
+
 pub const LEVEL_CATALOG: &[LevelEntry] = &[
     LevelEntry { path: "Levels/GV_ZoneA_Start.level", name: "Gremlin Village - Zone A", region: "Gremlin Village" },
     LevelEntry { path: "Levels/GV_ZoneB_Start.level", name: "Gremlin Village - Zone B", region: "Gremlin Village" },
@@ -143,6 +150,99 @@ pub const LEVEL_CATALOG: &[LevelEntry] = &[
     LevelEntry { path: "Levels/HM_StartM.Level", name: "Lonesome Manor", region: "Lonesome Manor" },
     LevelEntry { path: "Levels/ShadowBlot_Boss.level", name: "Shadow Blot Showdown", region: "Boss Arena" },
 ];
+
+fn infer_level_region(path_low: &str) -> &'static str {
+    if path_low.contains("2d_") || path_low.contains("steamboat") || path_low.contains("clockcleaners")
+        || path_low.contains("mickeysteamroller") || path_low.contains("fantasia")
+        || path_low.contains("thru") || path_low.contains("beanstalk") || path_low.contains("lonesomeghost")
+        || path_low.contains("hauntedhouse") || path_low.contains("whalers") || path_low.contains("castaway")
+        || path_low.contains("alpine") || path_low.contains("plutopia") || path_low.contains("ohwhataknight")
+        || path_low.contains("yeolden") || path_low.contains("mad_doctor") || path_low.contains("nautilus")
+        || path_low.contains("mechanical") || path_low.contains("jungle") || path_low.contains("sleeping")
+    {
+        "2D Projector Stage"
+    } else if path_low.contains("dbc") {
+        "Dark Beauty Castle"
+    } else if path_low.contains("gv_") || path_low.contains("gremlin") || path_low.contains("smallworld") || path_low.contains("clock") {
+        "Gremlin Village"
+    } else if path_low.contains("meanstreet") || path_low.contains("ms_") || path_low.contains("msusa") {
+        "Mean Street"
+    } else if path_low.contains("ostown") || path_low.contains("tt_") || path_low.contains("toontown") {
+        "OsTown"
+    } else if path_low.contains("mjm") || path_low.contains("mickeyjunk") {
+        "Mickeyjunk Mountain"
+    } else if path_low.contains("tl_") || path_low.contains("tomorrow") || path_low.contains("space") || path_low.contains("naut") {
+        "Tomorrow City"
+    } else if path_low.contains("potw") || path_low.contains("pirate") || path_low.contains("venture") || path_low.contains("tortuga") || path_low.contains("skull") {
+        "Ventureland / Pirates"
+    } else if path_low.contains("hm_") || path_low.contains("bog") || path_low.contains("nos_") || path_low.contains("manor") {
+        "Bog Easy / Lonesome Manor"
+    } else if path_low.contains("blot") || path_low.contains("boss") || path_low.contains("petetronic") || path_low.contains("hook") {
+        "Boss Encounter"
+    } else {
+        "Wasteland"
+    }
+}
+
+fn format_level_label(path: &str) -> String {
+    let stem = path
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches(".level")
+        .trim_end_matches(".Level")
+        .trim_end_matches(".LEVEL");
+    let clean = stem.replace('_', " ");
+    if clean.len() > 28 {
+        clean[..28].to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn build_level_items(discovered_paths: Vec<String>) -> Vec<LevelItem> {
+    let mut items: Vec<LevelItem> = Vec::with_capacity(discovered_paths.len().max(LEVEL_CATALOG.len()));
+    let mut seen = std::collections::HashSet::new();
+    // Put curated story/hub highlights first (only if present in discovered_paths or if discovered is empty)
+    let disc_set: std::collections::HashSet<String> = discovered_paths
+        .iter()
+        .map(|p| p.replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    for entry in LEVEL_CATALOG {
+        let low = entry.path.to_ascii_lowercase();
+        if disc_set.is_empty() || disc_set.contains(&low) {
+            seen.insert(low);
+            items.push(LevelItem {
+                path: entry.path.to_string(),
+                name: entry.name.to_string(),
+                region: entry.region.to_string(),
+            });
+        }
+    }
+    // Append EVERY other playable .level discovered from levels.pak / Levels/!
+    for path in discovered_paths {
+        let norm = path.replace('\\', "/");
+        let low = norm.to_ascii_lowercase();
+        if !seen.insert(low.clone()) {
+            continue;
+        }
+        items.push(LevelItem {
+            name: format_level_label(&norm),
+            region: infer_level_region(&low).to_string(),
+            path: norm,
+        });
+    }
+    if items.is_empty() {
+        for entry in LEVEL_CATALOG {
+            items.push(LevelItem {
+                path: entry.path.to_string(),
+                name: entry.name.to_string(),
+                region: entry.region.to_string(),
+            });
+        }
+    }
+    items
+}
 
 /// Resident UI PICA200 texture handles (stored in `g_uiTexPool`, never wiped on level transitions).
 #[derive(Default)]
@@ -603,32 +703,47 @@ pub fn level_load_rect() -> UiRect {
     UiRect::new(140.0, 202.0, 164.0, 26.0)
 }
 
-pub fn render_level_select(assets: &UiAssets, selected: usize, scroll: usize) {
-    let entry = &LEVEL_CATALOG[selected.min(LEVEL_CATALOG.len() - 1)];
+pub fn render_level_select(
+    assets: &UiAssets,
+    levels: &[LevelItem],
+    selected: usize,
+    scroll: usize,
+) {
+    let total = levels.len().max(1);
+    let sel = selected.min(total - 1);
+    let entry = &levels[sel];
 
     begin_top_left(true, COL_BG_DARK);
     if assets.title_bg != 0 {
         draw_image(0.0, 0.0, 400.0, 240.0, assets.title_bg, 0x99A4BCFF);
         fill_rect(0.0, 0.0, 400.0, 240.0, 0x0A1020B4);
     }
-    draw_parchment_card(UiRect::new(34.0, 46.0, 332.0, 146.0));
-    draw_text_centered(assets, 200.0, 62.0, "SELECT LEVEL", 1.5, 0x7A4E16FF);
-    fill_rect(64.0, 82.0, 272.0, 1.5, COL_BORDER_GOLD);
-    draw_text_centered(assets, 200.0, 98.0, entry.name, 1.2, COL_TEXT_INK);
-    draw_text_centered(assets, 200.0, 122.0, entry.region, 1.0, 0x524638FF);
-    draw_text_centered(assets, 200.0, 144.0, entry.path, 0.85, 0x766855FF);
-    draw_text_centered(assets, 200.0, 170.0, "[A] Load Level   [B] Back", 1.0, 0x3A2E1EFF);
+    draw_parchment_card(UiRect::new(26.0, 40.0, 348.0, 158.0));
+    draw_text_centered(assets, 200.0, 54.0, "SELECT LEVEL", 1.45, 0x7A4E16FF);
+    fill_rect(56.0, 74.0, 288.0, 1.5, COL_BORDER_GOLD);
+    draw_text_centered(assets, 200.0, 88.0, &entry.name, 1.15, COL_TEXT_INK);
+    draw_text_centered(assets, 200.0, 110.0, &entry.region, 1.0, 0x524638FF);
+    let path_disp = if entry.path.len() > 40 {
+        &entry.path[entry.path.len() - 40..]
+    } else {
+        entry.path.as_str()
+    };
+    draw_text_centered(assets, 200.0, 130.0, path_disp, 0.85, 0x766855FF);
+    let count_str = format!("Level {} / {}", sel + 1, total);
+    draw_text_centered(assets, 200.0, 150.0, &count_str, 0.95, 0x5A4426FF);
+    draw_text_centered(assets, 200.0, 174.0, "[A] Load   [L/R] Page   [B] Back", 0.95, 0x3A2E1EFF);
     flush();
 
     begin_bottom(true, COL_BG_DARK);
     draw_panel(UiRect::new(6.0, 6.0, 308.0, 228.0), COL_PANEL_DEEP, COL_BORDER_GOLD);
-    draw_text_centered(assets, 160.0, 16.0, "WASTELAND LEVELS", 1.2, COL_TEXT_GOLD);
+    let hdr = format!("WASTELAND LEVELS ({total})");
+    draw_text_centered(assets, 160.0, 16.0, &hdr, 1.15, COL_TEXT_GOLD);
     for vis in 0..LEVEL_ROWS_VISIBLE {
         let idx = scroll + vis;
-        if idx >= LEVEL_CATALOG.len() {
+        if idx >= levels.len() {
             break;
         }
-        draw_button(assets, level_row_rect(vis), LEVEL_CATALOG[idx].name, idx == selected, true);
+        draw_button(assets, level_row_rect(vis), &levels[idx].name, idx == sel, true);
     }
     draw_button(assets, level_scroll_up_rect(), "^", false, scroll > 0);
     draw_button(
@@ -636,7 +751,7 @@ pub fn render_level_select(assets: &UiAssets, selected: usize, scroll: usize) {
         level_scroll_down_rect(),
         "v",
         false,
-        scroll + LEVEL_ROWS_VISIBLE < LEVEL_CATALOG.len(),
+        scroll + LEVEL_ROWS_VISIBLE < levels.len(),
     );
     draw_button(assets, level_back_rect(), "Back [B]", false, true);
     draw_button(assets, level_load_rect(), "Load Level [A]", true, true);
@@ -736,12 +851,12 @@ pub fn render_loading(
     fill_rect(28.0, 42.0, 264.0, 1.0, COL_BORDER_DARK);
     let lines = [
         ("Circle Pad", "Move / Run Mickey"),
-        ("B Button", "Jump / Double Jump"),
+        ("A Button", "Jump / Double Jump"),
         ("Y Button", "Spin Attack"),
-        ("R / ZR", "Spray Paint (Tap: Blast)"),
-        ("L / ZL", "Spray Thinner (Tap: Blast)"),
-        ("Touch Screen", "Aim Brush & Quick HUD"),
-        ("C-Stick / DPad", "Rotate Camera"),
+        ("X / B Button", "Talk / Interact / Use"),
+        ("R / ZR", "Paint (Tap: Blast)"),
+        ("L / ZL", "Thinner (Tap: Blast)"),
+        ("C-Stick / DPad", "Camera (SELECT: Reset)"),
         ("START", "Pause Menu"),
     ];
     for (i, (k, v)) in lines.iter().enumerate() {
@@ -762,12 +877,22 @@ pub fn render_top_gameplay_overlay(
     show_fps: bool,
     fps: f32,
     movie_banner: Option<&str>,
+    show_usable_prompt: bool,
 ) {
-    let needs_overlay = fade_opacity > 0.01 || show_reticle || show_fps || movie_banner.is_some();
+    let needs_overlay = fade_opacity > 0.01
+        || show_reticle
+        || show_fps
+        || movie_banner.is_some()
+        || show_usable_prompt;
     if !needs_overlay {
         return;
     }
     unsafe { bw3ds_ui_begin_screen(screen_id, 0, 0) };
+
+    if show_usable_prompt {
+        draw_panel(UiRect::new(132.0, 206.0, 136.0, 24.0), 0x0B1224E4, COL_BORDER_GOLD);
+        draw_text_centered(assets, 200.0, 214.0, "[X] TALK / USE", 1.05, COL_TEXT_GOLD);
+    }
 
     if show_reticle {
         let rx = (aim_norm[0] * 400.0).clamp(12.0, 388.0);
@@ -796,7 +921,21 @@ pub fn render_top_gameplay_overlay(
     if show_fps {
         fill_rect(334.0, 4.0, 62.0, 15.0, 0x0A0E1AC0);
         draw_border(334.0, 4.0, 62.0, 15.0, 1.0, COL_BORDER_GOLD);
-        let s = format!("{:4.1} FPS", fps);
+        // Zero-allocation stack FPS formatting (no heap String per frame!)
+        let tenths = (fps.clamp(0.0, 99.9) * 10.0 + 0.5) as u32;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        let buf = [
+            if whole >= 10 { b'0' + (whole / 10) as u8 } else { b' ' },
+            b'0' + (whole % 10) as u8,
+            b'.',
+            b'0' + frac as u8,
+            b' ',
+            b'F',
+            b'P',
+            b'S',
+        ];
+        let s = unsafe { std::str::from_utf8_unchecked(&buf) };
         let col = if fps >= 28.0 {
             COL_THINNER
         } else if fps >= 20.0 {
@@ -804,7 +943,7 @@ pub fn render_top_gameplay_overlay(
         } else {
             COL_HEART_RED
         };
-        draw_text(assets, 336.0, 8.0, &s, 1.0, col);
+        draw_text(assets, 336.0, 8.0, s, 1.0, col);
     }
 
     if fade_opacity > 0.01 {

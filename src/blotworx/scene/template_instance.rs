@@ -69,6 +69,12 @@ fn dependency(
     if let Some((dir, _)) = owner.rsplit_once('/') {
         candidates.extend(candidates.clone().into_iter().map(|p| format!("{dir}/{p}")));
     }
+    // Check mounted packfile index FIRST across all candidates before touching slow loose filesystem dirs!
+    for candidate in &candidates {
+        if let Ok(Some(file)) = store.read_archive_only(candidate) {
+            return Ok(file);
+        }
+    }
     for candidate in candidates {
         if let Ok(file) = store.read(&candidate) {
             return Ok(file);
@@ -187,49 +193,115 @@ impl World {
                 }
             }
         }
-        let mut queue = std::collections::VecDeque::new();
-        for d in graph.values() {
-            for c in &d.components {
-                for p in &c.properties {
-                    if p.asset || p.palette {
-                        let mut paths = Vec::new();
-                        strings(&p.value, &mut paths);
-                        for path in paths {
-                            queue.push_back((d.source_scene.clone(), path));
+        #[cfg(target_os = "horizon")]
+        {
+            use std::cell::RefCell;
+            thread_local! {
+                static TEMPLATE_DEPS_CACHE: RefCell<std::collections::HashMap<String, Vec<VirtualFile>>> =
+                    RefCell::new(std::collections::HashMap::new());
+            }
+            let cache_key = name.to_ascii_lowercase();
+            let cached_files = TEMPLATE_DEPS_CACHE.with(|c| c.borrow().get(&cache_key).cloned());
+            if let Some(cached) = cached_files {
+                files = cached;
+            } else {
+                let mut queue = std::collections::VecDeque::new();
+                for d in graph.values() {
+                    for c in &d.components {
+                        for p in &c.properties {
+                            if p.asset || p.palette {
+                                let mut paths = Vec::new();
+                                strings(&p.value, &mut paths);
+                                for path in paths {
+                                    queue.push_back((d.source_scene.clone(), path));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut loaded = files.iter().map(|f| key(&f.path)).collect::<HashSet<_>>();
+                let mut requested = HashSet::new();
+                while let Some((owner, path)) = queue.pop_front() {
+                    if !requested.insert((key(&owner), key(&path))) {
+                        continue;
+                    }
+                    let file = dependency(store, &owner, &path)?;
+                    if !loaded.insert(key(&file.path)) {
+                        continue;
+                    }
+                    let identity = key(&file.path);
+                    if identity.ends_with(".nif") || identity.ends_with(".nif_wii") {
+                        for material in store.particle_files(&file.data)? {
+                            if loaded.insert(key(&material.path)) {
+                                files.push(material);
+                            }
+                        }
+                    } else if [".kfm", ".kfm_wii", ".hkw", ".hkx", ".hkx_wii"]
+                        .iter()
+                        .any(|ext| identity.ends_with(ext))
+                    {
+                        for r in crate::asset_graph::inspect(&file.path, &file.data)?.references {
+                            if r.kind == crate::asset_graph::ReferenceKind::Asset {
+                                queue.push_back((file.path.clone(), r.value));
+                            }
+                        }
+                    }
+                    files.push(file);
+                }
+                TEMPLATE_DEPS_CACHE.with(|c| {
+                    let mut map = c.borrow_mut();
+                    if map.len() >= 32 {
+                        map.clear();
+                    }
+                    map.insert(cache_key, files.clone());
+                });
+            }
+        }
+        #[cfg(not(target_os = "horizon"))]
+        {
+            let mut queue = std::collections::VecDeque::new();
+            for d in graph.values() {
+                for c in &d.components {
+                    for p in &c.properties {
+                        if p.asset || p.palette {
+                            let mut paths = Vec::new();
+                            strings(&p.value, &mut paths);
+                            for path in paths {
+                                queue.push_back((d.source_scene.clone(), path));
+                            }
                         }
                     }
                 }
             }
-        }
-        let mut loaded = files.iter().map(|f| key(&f.path)).collect::<HashSet<_>>();
-        let mut requested = HashSet::new();
-        while let Some((owner, path)) = queue.pop_front() {
-            if !requested.insert((key(&owner), key(&path))) {
-                continue;
-            }
-            let file = dependency(store, &owner, &path)?;
-            if !loaded.insert(key(&file.path)) {
-                continue;
-            }
-            let identity = key(&file.path);
-            if identity.ends_with(".nif") || identity.ends_with(".nif_wii") {
-                #[cfg(not(target_os = "horizon"))]
-                for material in store.particle_files(&file.data)? {
-                    if loaded.insert(key(&material.path)) {
-                        files.push(material);
+            let mut loaded = files.iter().map(|f| key(&f.path)).collect::<HashSet<_>>();
+            let mut requested = HashSet::new();
+            while let Some((owner, path)) = queue.pop_front() {
+                if !requested.insert((key(&owner), key(&path))) {
+                    continue;
+                }
+                let file = dependency(store, &owner, &path)?;
+                if !loaded.insert(key(&file.path)) {
+                    continue;
+                }
+                let identity = key(&file.path);
+                if identity.ends_with(".nif") || identity.ends_with(".nif_wii") {
+                    for material in store.particle_files(&file.data)? {
+                        if loaded.insert(key(&material.path)) {
+                            files.push(material);
+                        }
+                    }
+                } else if [".kfm", ".kfm_wii", ".hkw", ".hkx", ".hkx_wii"]
+                    .iter()
+                    .any(|ext| identity.ends_with(ext))
+                {
+                    for r in crate::asset_graph::inspect(&file.path, &file.data)?.references {
+                        if r.kind == crate::asset_graph::ReferenceKind::Asset {
+                            queue.push_back((file.path.clone(), r.value));
+                        }
                     }
                 }
-            } else if [".kfm", ".kfm_wii", ".hkw", ".hkx", ".hkx_wii"]
-                .iter()
-                .any(|ext| identity.ends_with(ext))
-            {
-                for r in crate::asset_graph::inspect(&file.path, &file.data)?.references {
-                    if r.kind == crate::asset_graph::ReferenceKind::Asset {
-                        queue.push_back((file.path.clone(), r.value));
-                    }
-                }
+                files.push(file);
             }
-            files.push(file);
         }
         let global = scenes
             .iter()
@@ -247,12 +319,12 @@ impl World {
         #[cfg(target_os = "horizon")]
         let sources = Default::default();
         let mut batch = scene_import::Batch::default();
-        batch.textures = self.texture_cache.clone();
-        batch.geometry_cache = self.scene_geometry_cache.clone();
+        batch.textures = std::mem::take(&mut self.texture_cache);
+        batch.geometry_cache = std::mem::take(&mut self.scene_geometry_cache);
         self.scene_collision_cache.seed(&mut batch);
         self.scene_sequence_cache.seed(&mut batch);
         let mut report = Report::default();
-        batch.append_source(
+        let append_res = batch.append_source(
             scope.clone(),
             scene,
             &files,
@@ -260,12 +332,19 @@ impl World {
             &sources,
             &mut report,
             None,
-        )?;
-        ensure!(
-            report.diagnostics.is_empty(),
-            "Template {name} preparation failed: {}",
-            report.diagnostics.join("; ")
         );
+        self.texture_cache = std::mem::take(&mut batch.textures);
+        if let Err(err) = append_res {
+            self.scene_geometry_cache = batch.geometry_cache;
+            return Err(err);
+        }
+        if !report.diagnostics.is_empty() {
+            self.scene_geometry_cache = batch.geometry_cache;
+            anyhow::bail!(
+                "Template {name} preparation failed: {}",
+                report.diagnostics.join("; ")
+            );
+        }
         let root = self.data_root.clone();
         let mut range =
             self.publish_entity_batch(&root, batch, report, &files, &sources, &scope, None)?;

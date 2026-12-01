@@ -121,6 +121,13 @@ impl Store {
         self.read_index(index)
     }
 
+    pub fn read_archive_only(&mut self, path: &str) -> Result<Option<VirtualFile>> {
+        if let Some(index) = self.resolve(path)? {
+            return Ok(Some(self.read_index(index)?));
+        }
+        Ok(None)
+    }
+
     pub fn read(&mut self, path: &str) -> Result<VirtualFile> {
         if let Some(index) = self.resolve(path)? {
             return self.read_index(index);

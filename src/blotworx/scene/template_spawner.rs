@@ -253,7 +253,18 @@ impl World {
                 ];
                 let entity = match prototype {
                     Prototype::Object(prototype) => self.clone_render_entity(*prototype, position, rotation, &group)?,
-                    Prototype::Template(name) => self.spawn_palette_root(owner, name, position, rotation, &group)?,
+                    Prototype::Template(name) => {
+                        #[cfg(target_os = "horizon")]
+                        match self.spawn_palette_root(owner, name, position, rotation, &group) {
+                            Ok(ent) => ent,
+                            Err(err) => {
+                                self.report.diagnostics.push(format!("3DS spawn {name} skipped: {err:#}"));
+                                continue;
+                            }
+                        }
+                        #[cfg(not(target_os = "horizon"))]
+                        self.spawn_palette_root(owner, name, position, rotation, &group)?
+                    }
                 };
                 if above_ground {
                     if let Err(error) = self.place_spawn_above_ground(entity, position, rotation) {

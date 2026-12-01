@@ -56,6 +56,8 @@ pub fn apply_model_pose(
 pub(super) struct SkinFrame {
     pose: Vec<[f32; 16]>,
     meshes: std::collections::HashMap<usize, (Arc<Vec<f32>>, SkinnedMesh)>,
+    #[cfg(target_os = "horizon")]
+    ping_pong: std::collections::HashMap<usize, ([Arc<Vec<f32>>; 2], u8)>,
 }
 
 #[derive(Clone)]
@@ -118,6 +120,44 @@ fn apply_model_pose_inner(
             .and_then(|s| s.iter().find(|s| s.block == mesh.block))
             .context("Player mesh has no decoded skin")?;
         let palette = skin::palette_from_model_pose(skin, pose)?;
+        #[cfg(target_os = "horizon")]
+        let skinned = if let Some(cache) = cache.as_mut() {
+            // Ping-pong two pre-allocated Arc<Vec<f32>> buffers per submesh so Arc::as_ptr changes
+            // (triggering PICA200 VBO repack) with ZERO heap allocations per frame!
+            let entry = cache
+                .ping_pong
+                .entry(mesh.draw)
+                .or_insert_with(|| ([Arc::new(draw.v_data.as_ref().clone()), Arc::new(draw.v_data.as_ref().clone())], 0));
+            entry.1 ^= 1;
+            let slot = &mut entry.0[entry.1 as usize];
+            let buf = Arc::make_mut(slot);
+            let (minimum, maximum) = skin::render_skinned_pose_into(
+                skin,
+                &palette,
+                &draw.v_data,
+                &mesh.positions,
+                &mesh.normals,
+                &mesh.sources,
+                mesh.transform,
+                buf,
+            )?;
+            SkinnedMesh {
+                vertices: slot.clone(),
+                minimum,
+                maximum,
+            }
+        } else {
+            SkinnedMesh::new(skin::render_skinned_pose(
+                skin,
+                &palette,
+                &draw.v_data,
+                &mesh.positions,
+                &mesh.normals,
+                &mesh.sources,
+                mesh.transform,
+            )?)
+        };
+        #[cfg(not(target_os = "horizon"))]
         let skinned = SkinnedMesh::new(
             skin::render_skinned_pose(skin,&palette,&draw.v_data,&mesh.positions,&mesh.normals,&mesh.sources,mesh.transform)?
         );

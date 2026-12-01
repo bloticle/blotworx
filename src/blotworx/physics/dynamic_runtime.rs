@@ -738,14 +738,17 @@ impl World {
             #[cfg(target_os = "horizon")]
             {
                 let ent_idx = self.dynamic_bodies[source].entity;
-                let t = &self.entities[ent_idx].transform;
-                let dx = t[12] - dyn_player_pos[0];
-                let dy = t[13] - dyn_player_pos[1];
-                let dz = t[14] - dyn_player_pos[2];
-                if dx * dx + dy * dy + dz * dz > 12.0 * 12.0
-                    && ((dyn_tick as usize + ent_idx) & 7) != 0
-                {
-                    continue;
+                let active_actor = self.actors.contains_key(&ent_idx) && !self.idle_actors.contains(&ent_idx);
+                if !active_actor {
+                    let t = &self.entities[ent_idx].transform;
+                    let dx = t[12] - dyn_player_pos[0];
+                    let dy = t[13] - dyn_player_pos[1];
+                    let dz = t[14] - dyn_player_pos[2];
+                    if dx * dx + dy * dy + dz * dz > 8.0 * 8.0
+                        && ((dyn_tick as usize + ent_idx) & 15) != 0
+                    {
+                        continue;
+                    }
                 }
             }
             if !self.collision.owner_in_world(owner)? {

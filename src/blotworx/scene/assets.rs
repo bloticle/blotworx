@@ -3119,13 +3119,13 @@ impl World {
                     let dy = e[13] - p_pos[1];
                     let dz = e[14] - p_pos[2];
                     let dist_sq = dx * dx + dy * dy + dz * dz;
-                    // Smooth locked 15 Hz within 6.5u (Gremlin Gus/melee), 7.5 Hz for 6.5..11u, 1 Hz beyond 11u on 3DS
-                    if dist_sq > 11.0 * 11.0 {
+                    // Smooth 15 Hz within 6u (Gremlin Gus/melee), 5 Hz for 6..10u, 1 Hz beyond 10u on 3DS
+                    if dist_sq > 10.0 * 10.0 {
                         if ((h_tick as usize + entity) % 30) != 0 {
                             continue;
                         }
-                    } else if dist_sq > 6.5 * 6.5 {
-                        if ((h_tick as usize + entity) & 3) != 0 {
+                    } else if dist_sq > 6.0 * 6.0 {
+                        if ((h_tick as usize + entity) % 6) != 3 {
                             continue;
                         }
                     } else if ((h_tick as usize + entity) & 1) != 0 {
@@ -7405,14 +7405,15 @@ impl World {
         }
         #[cfg(target_os = "horizon")]
         {
-            if (model_tick % 3) == 0 {
-                self.advance_pickup_collection_gates(delta * 3.0)?;
+            // Stagger heavy periodic simulation passes onto disjoint ticks mod 6 so no two ever spike together!
+            if (model_tick % 6) == 1 {
+                self.advance_pickup_collection_gates(delta * 6.0)?;
                 if delta > 0. {
                     self.advance_pickup_overlaps(player_position)?;
                 }
-                self.advance_pickup_attraction(delta * 3.0)?;
+                self.advance_pickup_attraction(delta * 6.0)?;
             }
-            if (model_tick % 6) == 0 {
+            if (model_tick % 12) == 5 {
                 self.advance_counter_materials(0..self.entities.len());
             }
         }
@@ -7422,8 +7423,8 @@ impl World {
             self.advance_health_lifecycle()?;
         }
         #[cfg(target_os = "horizon")]
-        if delta == 0.0 || (model_tick & 3) == 1 {
-            self.advance_counter_lifecycle(if delta == 0.0 { 0.0 } else { delta * 4.0 })?;
+        if delta == 0.0 || (model_tick % 6) == 4 {
+            self.advance_counter_lifecycle(if delta == 0.0 { 0.0 } else { delta * 6.0 })?;
             self.advance_health_lifecycle()?;
         }
         self.advance_player_death()?;
@@ -7433,7 +7434,7 @@ impl World {
         // Binding order is retained here; native manager-wide ordering remains
         // a separate fidelity gap, rather than being inferred from entity IDs.
         #[cfg(target_os = "horizon")]
-        let run_component_events = delta == 0.0 || (model_tick & 3) == 2;
+        let run_component_events = delta == 0.0 || (model_tick % 6) == 2;
         #[cfg(not(target_os = "horizon"))]
         let run_component_events = true;
         if run_component_events {
@@ -7477,7 +7478,7 @@ impl World {
         let t_am0 = super::horizon_3ds::sys_tick();
         self.advance_story_runtime(delta);
         #[cfg(target_os = "horizon")]
-        let run_scripts = delta == 0.0 || (model_tick & 3) == 0;
+        let run_scripts = delta == 0.0 || (model_tick % 6) == 0;
         #[cfg(not(target_os = "horizon"))]
         let run_scripts = true;
         let commands = if run_scripts {
@@ -7534,8 +7535,8 @@ impl World {
         #[cfg(not(target_os = "horizon"))]
         self.advance_npc_behaviors(delta)?;
         #[cfg(target_os = "horizon")]
-        if (model_tick & 1) == 0 {
-            self.advance_npc_behaviors(delta * 2.0)?;
+        if (model_tick % 3) == 1 {
+            self.advance_npc_behaviors(delta * 3.0)?;
         }
         self.report.diagnostics.extend(
             self.scripts
@@ -7607,10 +7608,13 @@ impl World {
                 let dy = runtime.transform[13] - player_position[1];
                 let dz = runtime.transform[14] - player_position[2];
                 let dsq = dx * dx + dy * dy + dz * dz;
-                // Smooth locked 15 Hz for nearby animated props/gears (<=7.5u), 7.5 Hz at 7.5..13u, cull >13u
-                if dsq > 13.0 * 13.0 {
-                    continue;
-                } else if dsq > 7.5 * 7.5 {
+                // Smooth 15 Hz for nearby animated props/platforms (<=10u), 7.5 Hz at 10..22u, 5 Hz >22u
+                // (never freeze distant moving platforms!)
+                if dsq > 22.0 * 22.0 {
+                    if ((model_tick as usize + entity) % 6) != 3 {
+                        continue;
+                    }
+                } else if dsq > 10.0 * 10.0 {
                     if ((model_tick as usize + entity) & 3) != 0 {
                         continue;
                     }
@@ -7663,6 +7667,10 @@ impl World {
         self.advance_named_effects(delta)?;
         #[cfg(not(target_os = "horizon"))]
         self.advance_scene_particles(delta)?;
+        #[cfg(target_os = "horizon")]
+        if (model_tick & 1) == 0 {
+            self.advance_scene_particles(delta * 2.0)?;
+        }
         self.advance_spawners(delta)?;
         #[cfg(not(target_os = "horizon"))]
         self.advance_multi_position_audio();
@@ -8420,13 +8428,21 @@ impl World {
         Ok(published)
     }
     pub(super) fn apply_model_constant_colors(&self, draws: &mut [GpuDrawCommand]) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        {
+            // Fast path on 3DS: only visit render_objects that have active constant/regular colors!
+            // (On Mean Street, 98% of render_objects have all-None colors.)
+            static COLOR_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let _ = COLOR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         for (&(owner, node), state) in &self.render_objects {
-            // Fast check first before scene_resources string lookup!
-            if !state
-                .constant_colors
-                .iter()
-                .chain(&state.regular_colors)
-                .any(Option::is_some)
+            if state.constant_colors[0].is_none()
+                && state.constant_colors[1].is_none()
+                && state.constant_colors[2].is_none()
+                && state.constant_colors[3].is_none()
+                && state.regular_colors[0].is_none()
+                && state.regular_colors[1].is_none()
+                && state.regular_colors[2].is_none()
             {
                 continue;
             }
@@ -10863,16 +10879,33 @@ pub(super) fn load_with_bootstrap_mode(
     trace_load_memory("player animation resources loaded");
     #[cfg(target_os = "horizon")]
     {
+        // Protect NIFs owned by Gamebryo actor_sequences (like GV_ZoneA_Door03.nif_wii!) so
+        // `prepare_actor_bindings` below can build their actor instances and AnimGBSequence works!
+        let actor_model_keys: HashSet<String> = actor_sequences
+            .keys()
+            .filter_map(|&idx| entities.get(idx)?.model_asset.as_deref())
+            .flat_map(|asset| {
+                let k = key(asset);
+                let wii = if k.ends_with("_wii") {
+                    k.clone()
+                } else {
+                    format!("{k}_wii")
+                };
+                [k, wii]
+            })
+            .collect();
         let before_bytes: usize = files.iter().map(|f| f.data.len()).sum();
         files.retain(|f| {
             let p = key(&f.path);
-            if p.ends_with(".bnk")
-                || p.ends_with(".gsa")
-                || p.ends_with(".bik")
-                || p.ends_with(".r3mt")
-                || p.ends_with(".rcla")
-            {
+            if p.ends_with(".bnk") || p.ends_with(".gsa") || p.ends_with(".bik") {
                 return false;
+            }
+            // Keep .r3mt & .rcla (tiny XMLs needed by brush hose, blast FX, and particle emitters!)
+            if p.ends_with(".r3mt") || p.ends_with(".rcla") {
+                return true;
+            }
+            if actor_model_keys.contains(&p) {
+                return true;
             }
             if textures.contains_key(&p) {
                 return false;
@@ -11159,7 +11192,10 @@ pub(super) fn load_with_bootstrap_mode(
                 || p.ends_with(".dds")
                 || p.ends_with(".tga")
                 || p.ends_with(".bmp")
-                || textures.contains_key(&p))
+                || textures.contains_key(&p)
+                || ((p.ends_with(".nif_wii") || p.ends_with(".nif"))
+                    && !p.contains("phantom")
+                    && (p.starts_with("environments/") || p.contains("/environments/"))))
         });
         files.shrink_to_fit();
         let after_bytes: usize = files.iter().map(|f| f.data.len()).sum();

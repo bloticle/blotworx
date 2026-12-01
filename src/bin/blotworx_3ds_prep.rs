@@ -238,11 +238,10 @@ mod desktop {
     }
 
     fn should_strip(path_lower: &str) -> bool {
+        // Keep .r3mt and .rcla (tiny 1-3 KB XMLs needed by particle emitters, brush hose, blast FX, and pickups!)
         path_lower.ends_with(".bnk")
             || path_lower.ends_with(".gsa")
             || path_lower.ends_with(".bik")
-            || path_lower.ends_with(".r3mt")
-            || path_lower.ends_with(".rcla")
     }
 
     fn is_hero_or_hud_texture(path_lower: &str) -> bool {

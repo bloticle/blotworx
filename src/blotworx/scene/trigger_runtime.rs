@@ -308,15 +308,17 @@ impl World {
 
     pub(super) fn advance_triggers(&mut self, position: [f32; 3], delta: f32) -> Result<()> {
         #[cfg(target_os = "horizon")]
-        let delta = {
+        let (delta, scan_regular) = {
             static TRIG_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let t = TRIG_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Run trigger scan at 5 Hz on 3DS (still fires delayed pending outputs immediately if any)
-            if (t % 6) != 0 && self.triggers.pending.is_empty() {
+            // Run damage triggers (thinner pools) at 10 Hz, regular volume/plane triggers at 5 Hz!
+            if (t % 3) != 0 && self.triggers.pending.is_empty() {
                 return Ok(());
             }
-            delta * 6.0
+            (delta * 3.0, (t % 6) == 0)
         };
+        #[cfg(not(target_os = "horizon"))]
+        let scan_regular = true;
         self.suspend_inactive_trigger_overlaps();
         let mut state = std::mem::take(&mut self.triggers);
         let previous_player_position = state.previous_player_position.replace(position);
@@ -341,34 +343,83 @@ impl World {
                     state.pending.push((due, entity, output));
                 }
             }
-            for entity in 0..self.entities.len() {
+            #[cfg(target_os = "horizon")]
+            let candidate_entities: Vec<(usize, bool)> = {
+                use std::cell::RefCell;
+                thread_local! {
+                    static TRIG_CACHE: RefCell<(usize, usize, Vec<(usize, bool)>)> =
+                        RefCell::new((0, 0, Vec::new()));
+                }
+                let ptr = self.entities.as_ptr() as usize;
+                let len = self.entities.len();
+                TRIG_CACHE.with(|cell| {
+                    let mut c = cell.borrow_mut();
+                    if c.0 != ptr || c.1 != len {
+                        c.0 = ptr;
+                        c.1 = len;
+                        c.2.clear();
+                        for (idx, ent) in self.entities.iter().enumerate() {
+                            let mut has_trig = false;
+                            let mut has_dmg = false;
+                            for comp in &ent.components {
+                                match comp.class_name.as_str() {
+                                    "TriggerDamageComponent" => {
+                                        has_trig = true;
+                                        has_dmg = true;
+                                    }
+                                    "TriggerVolumeComponent" | "TriggerPlaneComponent" => {
+                                        has_trig = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if has_trig {
+                                c.2.push((idx, has_dmg));
+                            }
+                        }
+                    }
+                    c.2.clone()
+                })
+            };
+            #[cfg(not(target_os = "horizon"))]
+            let candidate_entities = (0..self.entities.len()).map(|e| (e, false));
+            for (entity, is_damage_cached) in candidate_entities {
                 if self.removed_entities.contains(&entity) || !self.entity_scene_active(entity) {
                     continue;
                 }
-                let has_trigger = self.entities[entity].components.iter().any(|c| {
-                    matches!(
-                        c.class_name.as_str(),
-                        "TriggerVolumeComponent"
-                            | "TriggerPlaneComponent"
-                            | "TriggerDamageComponent"
-                    )
-                });
-                if !has_trigger {
-                    continue;
-                }
-                #[cfg(target_os = "horizon")]
+                #[cfg(not(target_os = "horizon"))]
                 {
-                    // Skip faraway triggers (>26u from Mickey) unless Mickey was already tracked inside them
-                    let t = &self.entities[entity].transform;
-                    let dx = t[12] - position[0];
-                    let dy = t[13] - position[1];
-                    let dz = t[14] - position[2];
-                    if dx * dx + dy * dy + dz * dz > 20.0 * 20.0
-                        && !state.visits.iter().any(|((e, _), v)| *e == entity && v.inside)
-                    {
+                    let has_trigger = self.entities[entity].components.iter().any(|c| {
+                        matches!(
+                            c.class_name.as_str(),
+                            "TriggerVolumeComponent"
+                                | "TriggerPlaneComponent"
+                                | "TriggerDamageComponent"
+                        )
+                    });
+                    if !has_trigger {
                         continue;
                     }
                 }
+                #[cfg(target_os = "horizon")]
+                {
+                    if !is_damage_cached && !scan_regular {
+                        continue;
+                    }
+                    // NEVER distance-cull TriggerDamageComponent (large thinner pools have distant pivots!)
+                    if !is_damage_cached {
+                        let t = &self.entities[entity].transform;
+                        let dx = t[12] - position[0];
+                        let dy = t[13] - position[1];
+                        let dz = t[14] - position[2];
+                        if dx * dx + dy * dy + dz * dz > 36.0 * 36.0
+                            && !state.visits.iter().any(|((e, _), v)| *e == entity && v.inside)
+                        {
+                            continue;
+                        }
+                    }
+                }
+                let _ = (is_damage_cached, scan_regular);
                 let triggers = self.entities[entity]
                     .components
                     .iter()
