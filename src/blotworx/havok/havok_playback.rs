@@ -346,32 +346,35 @@ impl Playback {
                 prepared.activate_pending(graph, resources)?;
                 prepared.transitions.topology_changed = false;
             }
-            let mut tracks = std::collections::BTreeMap::new();
-            for node in &prepared.plan.nodes {
-                if let Some(definition) = prepared.state.clips.get(&node.object) {
-                    let resource = resources.clip_binding(&definition.settings.animation_name,definition.settings.animation_binding_index)?;
-                    tracks.insert(
-                        node.object.clone(),
-                        prepared.clips.sample(
-                            &node.object,
-                            definition,
-                            prepared.state.words(),
-                            resource,
-                            self.rig.bones.len(),
-                        )?,
-                    );
+            let skip_pose_eval = false;
+            if !skip_pose_eval {
+                let mut tracks = std::collections::BTreeMap::new();
+                for node in &prepared.plan.nodes {
+                    if let Some(definition) = prepared.state.clips.get(&node.object) {
+                        let resource = resources.clip_binding(&definition.settings.animation_name,definition.settings.animation_binding_index)?;
+                        tracks.insert(
+                            node.object.clone(),
+                            prepared.clips.sample(
+                                &node.object,
+                                definition,
+                                prepared.state.words(),
+                                resource,
+                                self.rig.bones.len(),
+                            )?,
+                        );
+                    }
                 }
+                let output = compose(
+                    graph,
+                    prepared,
+                    &self.rig,
+                    &self.property_words,
+                    self.mirrored_skeleton.as_ref(),
+                    tracks,
+                )?;
+                self.pose = super::pose_blend::resolve(&self.rig, &output.transforms)?;
+                self.attributes = output.attributes;
             }
-            let output = compose(
-                graph,
-                prepared,
-                &self.rig,
-                &self.property_words,
-                self.mirrored_skeleton.as_ref(),
-                tracks,
-            )?;
-            self.pose = super::pose_blend::resolve(&self.rig, &output.transforms)?;
-            self.attributes = output.attributes;
             self.emitted_frames
                 .push(std::mem::take(&mut self.pending_emitted));
         }

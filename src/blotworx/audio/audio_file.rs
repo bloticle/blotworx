@@ -51,7 +51,11 @@ impl Spec {
         let f=File::open(&self.path).with_context(||format!("Open streaming voice {}",self.path.display()))?;
         ensure!(f.metadata()?.len()==self.file_bytes,"External audio changed after preparation");
         ensure!(layout.samples==self.definition.sample_count as usize,"External voice layout disagrees with media");
-        Ok(Reader{file:BufReader::with_capacity(8192,f),spec:self.clone(),layout,decoder:self.definition.decoder.clone(),time:0,next_raw:0,next_frame:None,encoded:None,cache:VecDeque::with_capacity(2),read_bytes:0,window:None})
+        #[cfg(target_os = "horizon")]
+        let cap = 32768;
+        #[cfg(not(target_os = "horizon"))]
+        let cap = 8192;
+        Ok(Reader{file:BufReader::with_capacity(cap,f),spec:self.clone(),layout,decoder:self.definition.decoder.clone(),time:0,next_raw:0,next_frame:None,encoded:None,cache:VecDeque::with_capacity(2),read_bytes:0,window:None})
     }
     pub(super) fn open_window(&self, offset:u64, lead:u64, length:u64) -> Result<Reader> {
         ensure!(offset.checked_add(length).is_some_and(|end| end <= u64::from(self.definition.sample_count)), "Music clip exceeds external DSP media");
@@ -74,8 +78,25 @@ impl Reader {
             if time >= length { return Ok(None); }
             offset + time
         } else { time };
+        // O(1) hot-path check against the most recently decoded 14-sample DSP chunk
+        if let Some(c) = self.cache.back() {
+            if time >= c.time && time < c.time + c.len as u64 {
+                return Ok(Some(c.samples[(time - c.time) as usize]));
+            }
+        }
         if self.layout.index(time).is_none() {return Ok(None);}
         if self.cache.front().is_some_and(|c|time<c.time) {self.time=0;self.next_raw=0;self.decoder=self.spec.definition.decoder.clone();self.cache.clear();}
+        #[cfg(target_os = "horizon")]
+        if time > self.time.saturating_add(256) {
+            if let Some(raw) = self.layout.index(time) {
+                let aligned = (raw / 14) * 14;
+                let back = (raw - aligned) as u64;
+                self.time = time.saturating_sub(back);
+                self.next_raw = aligned;
+                self.decoder.history = [0, 0];
+                self.cache.clear();
+            }
+        }
         while self.time<=time {
             let raw=self.layout.index(self.time).context("Stream ended before requested sample")?;let mut context=None;
             if raw!=self.next_raw {

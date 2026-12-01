@@ -44,12 +44,12 @@ impl Requests {
             let requested = Arc::clone(&name);
             let root = root.to_owned();
             let ctx = ctx.clone();
-            #[cfg(target_os = "emscripten")]
+            #[cfg(any(target_os = "emscripten", target_os = "horizon"))]
             {
                 let _ = sender.send(Source::read(&root, requested));
                 ctx.request_repaint();
             }
-            #[cfg(not(target_os = "emscripten"))]
+            #[cfg(not(any(target_os = "emscripten", target_os = "horizon")))]
             std::thread::spawn(move || {
                 let _ = sender.send(Source::read(&root, requested));
                 ctx.request_repaint();
@@ -203,17 +203,38 @@ impl Source {
             .context("Scene filename missing")?
             .to_string_lossy();
         let archive = format!("{stem}.pak");
-        let archive = std::fs::read_dir(root.join("packfiles"))?
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&archive)
-            })
-            .with_context(|| format!("Required streamed scene archive missing: {archive}"))?
-            .path();
+        #[cfg(target_os = "horizon")]
+        let cached_archive = {
+            let cache_dir = root.join("3ds_cache").join("packfiles");
+            let direct = cache_dir.join(&archive);
+            if direct.is_file() {
+                Some(direct)
+            } else {
+                std::fs::read_dir(&cache_dir)
+                    .ok()
+                    .and_then(|rd| {
+                        rd.filter_map(Result::ok)
+                            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&archive))
+                            .map(|e| e.path())
+                    })
+            }
+        };
+        #[cfg(not(target_os = "horizon"))]
+        let cached_archive: Option<std::path::PathBuf> = None;
+        let archive = match cached_archive {
+            Some(p) => p,
+            None => std::fs::read_dir(root.join("packfiles"))?
+                .collect::<std::io::Result<Vec<_>>>()?
+                .into_iter()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&archive)
+                })
+                .with_context(|| format!("Required streamed scene archive missing: {archive}"))?
+                .path(),
+        };
         let archive_name=archive.file_name().context("Scene archive filename missing")?.to_string_lossy().into_owned();
         let files = crate::pack_io::read(std::fs::read(archive)?)?.pak.files;
         let file = files

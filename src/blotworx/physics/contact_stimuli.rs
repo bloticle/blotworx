@@ -98,6 +98,19 @@ impl World {
             .or_else(||self.entities.iter().position(|candidate|std::ptr::eq(candidate,entity)))
     }
     pub(super) fn advance_contact_stimuli(&mut self,dt:f32)->Result<()> {
+        #[cfg(target_os = "horizon")]
+        let (dt, player_pos) = {
+            static STIM_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if STIM_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 3 != 0 {
+                return Ok(());
+            }
+            let p = self
+                .entities
+                .get(self.player_entity)
+                .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+                .unwrap_or([0.0; 3]);
+            (dt * 3.0, p)
+        };
         let mut player_support = None;
         if self.script_player_available && self.script_player.grounded
             && self.script_player.support_state == Some(super::support::State::Supported)
@@ -111,7 +124,25 @@ impl World {
         // Read active rates before querying physics. Disabled emitters neither
         // allocate contacts nor retain another copy of their reflected data.
         for emitter in 0..self.entities.len() {
-            if self.removed_entities.contains(&emitter) || !self.entity_scene_active(emitter) {continue}
+            if self.removed_entities.contains(&emitter)
+                || !self.entities[emitter]
+                    .components
+                    .iter()
+                    .any(|c| c.class_name == "PhysicsStimulusComponent")
+                || !self.entity_scene_active(emitter)
+            {
+                continue;
+            }
+            #[cfg(target_os = "horizon")]
+            if emitter != self.player_entity {
+                let t = &self.entities[emitter].transform;
+                let dx = t[12] - player_pos[0];
+                let dy = t[13] - player_pos[1];
+                let dz = t[14] - player_pos[2];
+                if dx * dx + dy * dy + dz * dz > 24.0 * 24.0 {
+                    continue;
+                }
+            }
             let components=self.entities[emitter].components.iter().enumerate()
                 .filter(|(i,c)|c.class_name=="PhysicsStimulusComponent" &&
                     !self.component_control.disabled.get(&emitter).and_then(|v|v.get(i)).copied().unwrap_or(false) &&

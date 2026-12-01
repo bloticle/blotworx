@@ -192,7 +192,7 @@ pub struct CachedNifScene {
     pub total_tris: usize,
 }
 
-pub(crate) fn build_cached_scene(nif: &NifFile) -> CachedNifScene {
+pub fn build_cached_scene(nif: &NifFile) -> CachedNifScene {
     let world_mats = compute_world_transforms(nif);
     let mut paths = HashMap::new();
     let mut app_culled = std::collections::HashSet::new();
@@ -2081,7 +2081,70 @@ fn decode_uncompressed_dds(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, width, height))
 }
 
-pub(crate) fn decode_image_bytes(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+pub fn decode_image_bytes(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    #[cfg(target_os = "horizon")]
+    if crate::render_support::cache_3ds::is_bw3t(data) {
+        if let Some((w, h, _, _)) = crate::render_support::cache_3ds::parse_bw3t(data) {
+            return Some((data.to_vec(), w | crate::render_support::cache_3ds::BW3T_WIDTH_FLAG, h));
+        }
+    }
+    let decoded = decode_image_bytes_full(data)?;
+    #[cfg(target_os = "horizon")]
+    {
+        return Some(downscale_rgba_for_3ds(decoded.0, decoded.1, decoded.2, 64));
+    }
+    #[cfg(not(target_os = "horizon"))]
+    Some(decoded)
+}
+
+#[cfg(target_os = "horizon")]
+fn downscale_rgba_for_3ds(rgba: Vec<u8>, width: u32, height: u32, max_dim: u32) -> (Vec<u8>, u32, u32) {
+    if width == 0 || height == 0 || (width <= max_dim && height <= max_dim) {
+        return (rgba, width, height);
+    }
+    let dst_w = width.min(max_dim).max(8);
+    let dst_h = height.min(max_dim).max(8);
+    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    let sw = width as usize;
+    let sh = height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    for dy in 0..dh {
+        let y0 = (dy * sh) / dh;
+        let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            let mut r = 0u32;
+            let mut g = 0u32;
+            let mut b = 0u32;
+            let mut a = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                let row = sy * sw;
+                for sx in x0..x1 {
+                    let idx = (row + sx) * 4;
+                    if idx + 3 < rgba.len() {
+                        r += rgba[idx] as u32;
+                        g += rgba[idx + 1] as u32;
+                        b += rgba[idx + 2] as u32;
+                        a += rgba[idx + 3] as u32;
+                        count += 1;
+                    }
+                }
+            }
+            let c = count.max(1);
+            let dst_idx = (dy * dw + dx) * 4;
+            out[dst_idx] = (r / c) as u8;
+            out[dst_idx + 1] = (g / c) as u8;
+            out[dst_idx + 2] = (b / c) as u8;
+            out[dst_idx + 3] = (a / c) as u8;
+        }
+    }
+    (out, dst_w, dst_h)
+}
+
+fn decode_image_bytes_full(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     if let Ok(nif) = NifFile::load_bytes(data) {
         for (block_index, block) in nif.blocks.iter().enumerate() {
             if let NiObject::Unknown(raw) = block {

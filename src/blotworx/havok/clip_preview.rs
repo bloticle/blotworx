@@ -79,7 +79,17 @@ impl SkinnedMesh {
 
 impl SkinFrame {
     pub(super) fn apply(&mut self, world: &World, pose: &[[f32; 16]], draws: &mut [GpuDrawCommand]) -> Result<()> {
-        if self.pose != pose {
+        self.apply_with_reskin(world, pose, draws, true)
+    }
+
+    pub(super) fn apply_with_reskin(
+        &mut self,
+        world: &World,
+        pose: &[[f32; 16]],
+        draws: &mut [GpuDrawCommand],
+        allow_reskin: bool,
+    ) -> Result<()> {
+        if allow_reskin && self.pose != pose {
             self.pose.clear();
             self.pose.extend_from_slice(pose);
             self.meshes.clear();

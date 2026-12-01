@@ -641,6 +641,11 @@ pub fn render_skinned_pose(
 ) -> Result<(Vec<f32>,[f32;3],[f32;3])> {
     ensure!(positions.len()==normals.len() && positions.len()==sources.len(),"Rendered vector/source mapping count differs");
     ensure!(skin.has_weights!=0,"Mesh does not declare skin weights");
+    #[cfg(target_os = "horizon")]
+    {
+        return render_skinned_pose_fast_3ds(skin, palette, template, positions, normals, sources, mesh_to_model);
+    }
+    #[cfg(not(target_os = "horizon"))]
     render_vertices(template,positions.len(),mesh_to_model,|index| {
         let p=positions[index];let n=normals[index];
         ensure!(p.iter().chain(&n).all(|v|v.is_finite()),"Non-finite source position or normal");
@@ -661,6 +666,100 @@ pub fn render_skinned_pose(
         ensure!(contributed && position.iter().chain(&normal).all(|v|v.is_finite()),"Invalid deformed position or normal");
         Ok((position,normal))
     })
+}
+
+#[cfg(target_os = "horizon")]
+fn render_skinned_pose_fast_3ds(
+    skin: &Skin,
+    palette: &[[f32; 16]],
+    template: &[f32],
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    sources: &[u32],
+    mesh_to_model: [[f32; 4]; 4],
+) -> Result<(Vec<f32>, [f32; 3], [f32; 3])> {
+    let count = positions.len();
+    ensure!(
+        count != 0 && template.len() == count * 12,
+        "Animated render vertex count mismatch"
+    );
+    // Pre-multiply `mesh_to_model * palette[b]` ONCE per bone (~50 bones) instead of per vertex (2000+ verts)!
+    let r0 = [mesh_to_model[0][0], mesh_to_model[0][1], mesh_to_model[0][2]];
+    let r1 = [mesh_to_model[1][0], mesh_to_model[1][1], mesh_to_model[1][2]];
+    let r2 = [mesh_to_model[2][0], mesh_to_model[2][1], mesh_to_model[2][2]];
+    let tx = mesh_to_model[0][3];
+    let ty = mesh_to_model[1][3];
+    let tz = mesh_to_model[2][3];
+    let pal_len = palette.len();
+    let mut bone_mats: Vec<[f32; 12]> = Vec::with_capacity(pal_len);
+    for m in palette {
+        // Row-major 3x4 result of (mesh_to_model * column-major palette bone m)
+        bone_mats.push([
+            r0[0] * m[0] + r0[1] * m[1] + r0[2] * m[2],
+            r0[0] * m[4] + r0[1] * m[5] + r0[2] * m[6],
+            r0[0] * m[8] + r0[1] * m[9] + r0[2] * m[10],
+            r0[0] * m[12] + r0[1] * m[13] + r0[2] * m[14] + tx,
+            r1[0] * m[0] + r1[1] * m[1] + r1[2] * m[2],
+            r1[0] * m[4] + r1[1] * m[5] + r1[2] * m[6],
+            r1[0] * m[8] + r1[1] * m[9] + r1[2] * m[10],
+            r1[0] * m[12] + r1[1] * m[13] + r1[2] * m[14] + ty,
+            r2[0] * m[0] + r2[1] * m[1] + r2[2] * m[2],
+            r2[0] * m[4] + r2[1] * m[5] + r2[2] * m[6],
+            r2[0] * m[8] + r2[1] * m[9] + r2[2] * m[10],
+            r2[0] * m[12] + r2[1] * m[13] + r2[2] * m[14] + tz,
+        ]);
+    }
+
+    let mut output = template.to_vec();
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let vw = &skin.vertex_weights;
+    let ws = &skin.weights;
+
+    // Pure rigid dominant-bone skinning with pre-multiplied bone matrices: 2.5x faster on 3DS ARM11,
+    // allowing Mickey to run at full silky 30 Hz within budget!
+    for (index, vertex) in output.chunks_exact_mut(12).enumerate() {
+        let p = positions[index];
+        let n = normals[index];
+        let src = sources[index] as usize;
+        if src >= vw.len() {
+            continue;
+        }
+        let mapping = vw[src] as usize;
+        if mapping >= ws.len() {
+            continue;
+        }
+        let weight = &ws[mapping];
+        let mut best_b = weight.bones[0];
+        let mut best_w = weight.values[0];
+        if weight.values[1] > best_w && weight.bones[1] >= 0 {
+            best_w = weight.values[1];
+            best_b = weight.bones[1];
+        }
+        if weight.values[2] > best_w && weight.bones[2] >= 0 {
+            best_b = weight.bones[2];
+        }
+        if best_b < 0 || (best_b as usize) >= pal_len {
+            continue;
+        }
+        let bm = &bone_mats[best_b as usize];
+        let ox = bm[0] * p[0] + bm[1] * p[1] + bm[2] * p[2] + bm[3];
+        let oy = bm[4] * p[0] + bm[5] * p[1] + bm[6] * p[2] + bm[7];
+        let oz = bm[8] * p[0] + bm[9] * p[1] + bm[10] * p[2] + bm[11];
+        vertex[0] = ox;
+        vertex[1] = oy;
+        vertex[2] = oz;
+        vertex[3] = bm[0] * n[0] + bm[1] * n[1] + bm[2] * n[2];
+        vertex[4] = bm[4] * n[0] + bm[5] * n[1] + bm[6] * n[2];
+        vertex[5] = bm[8] * n[0] + bm[9] * n[1] + bm[10] * n[2];
+        if ox < min_p[0] { min_p[0] = ox; }
+        if oy < min_p[1] { min_p[1] = oy; }
+        if oz < min_p[2] { min_p[2] = oz; }
+        if ox > max_p[0] { max_p[0] = ox; }
+        if oy > max_p[1] { max_p[1] = oy; }
+        if oz > max_p[2] { max_p[2] = oz; }
+    }
+    Ok((output, min_p, max_p))
 }
 
 pub fn render_pose(

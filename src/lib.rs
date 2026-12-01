@@ -34,7 +34,7 @@ mod mod_project;
 mod nif_properties;
 mod nif_save;
 mod nif_textures;
-mod pack_io;
+pub mod pack_io;
 mod scene_authoring;
 mod subtitles;
 mod tev;

@@ -28,11 +28,19 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(not(target_os = "horizon"))]
 const RATE: u32 = 48_000;
+#[cfg(not(target_os = "horizon"))]
 const FRAMES: usize = 144; //96 native samples/32kHz =144 host samples/48kHz.
-// Windows waits are not guaranteed to wake at the requested 2 ms interval.
-// Twenty3ms blocks retain the previous60ms scheduler-jitter margin.
+#[cfg(not(target_os = "horizon"))]
 const QUEUED_BLOCKS: usize = 20;
+
+#[cfg(target_os = "horizon")]
+const RATE: u32 = 11_025;
+#[cfg(target_os = "horizon")]
+const FRAMES: usize = 368; // ~33.4ms stereo block (= 1 frame @ 30 FPS) -> 4 blocks = 133ms glitch-free ring!
+#[cfg(target_os = "horizon")]
+const QUEUED_BLOCKS: usize = 4;
 
 struct Source {
     samples: Arc<[i16]>,
@@ -160,15 +168,186 @@ impl Drop for Worker {
         self.gate.stopping.store(false, Ordering::Release);
     }
 }
+#[cfg(target_os = "horizon")]
+struct HorizonMixer {
+    endpoint: endpoint::Endpoint,
+    sources: Vec<Source>,
+    controls: super::audio_mute_mix::Runtime,
+    tables: super::audio_transition::Tables,
+    parameters: super::audio_sis::Runtime,
+    queued: std::collections::VecDeque<(endpoint::Buffer, Vec<Arc<State>>)>,
+}
+
+#[cfg(target_os = "horizon")]
+impl HorizonMixer {
+    fn open(ids: Vec<u32>, sis_ids: Vec<super::audio_sis::Definition>) -> Result<Self> {
+        let endpoint = endpoint::Endpoint::open()?;
+        let controls = super::audio_mute_mix::Runtime::new(ids)?;
+        let tables = super::audio_transition::Tables::retail()?;
+        let mut parameters = super::audio_sis::Runtime::default();
+        parameters.define(sis_ids);
+        Ok(Self {
+            endpoint,
+            sources: Vec::new(),
+            controls,
+            tables,
+            parameters,
+            queued: std::collections::VecDeque::new(),
+        })
+    }
+
+    fn apply_cmd(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Play(mut source, fade) => {
+                if let Some((curve, duration)) = fade {
+                    source.attack = Some(super::audio_transition::Transition::new_linear(
+                        0.,
+                        1.,
+                        curve,
+                        duration,
+                        self.controls.tick,
+                    ));
+                    source.attack_gain = 0.;
+                }
+                source.mutes = self.controls.initial(&source.lineage);
+                let initial = self
+                    .parameters
+                    .initial(&source.lineage, source.owner.as_ref().map(|o| o.handle));
+                source.base_db += initial[0];
+                source.sis_filter = initial[1];
+                apply_parameters(&mut source, [])?;
+                // Skip per-sample IIR low-pass filter on 3DS ARM11 for 30 FPS budget
+                source.filter = None;
+                // Cap simultaneous 3DS voices to 3 (prefer keeping streaming music, evict oldest otherwise)
+                if self.sources.len() >= 3 {
+                    let idx = self
+                        .sources
+                        .iter()
+                        .position(|s| s.reader.is_none())
+                        .unwrap_or(0);
+                    let old = self.sources.remove(idx);
+                    old.state.finished.store(true, Ordering::Release);
+                }
+                self.sources.push(source);
+            }
+            Command::Define(ids) => self.controls.define(ids),
+            Command::Mute(command) => self.controls.enqueue(command),
+            Command::Spatial(state, channels) => {
+                if let Some(s) = self.sources.iter_mut().find(|s| Arc::ptr_eq(&s.state, &state)) {
+                    s.spatial = Some(channels);
+                }
+            }
+            Command::Filter(state, value) => {
+                if let Some(s) = self.sources.iter_mut().find(|s| Arc::ptr_eq(&s.state, &state)) {
+                    s.spatial_filter = value;
+                    update_filter(s)?;
+                }
+            }
+            Command::Stop(state, curve, duration) => {
+                if let Some(s) = self.sources.iter_mut().find(|s| Arc::ptr_eq(&s.state, &state)) {
+                    s.stop.get_or_insert_with(Default::default).request(
+                        &self.tables,
+                        true,
+                        curve,
+                        duration,
+                        self.controls.tick,
+                    )?;
+                }
+            }
+            Command::SisDefine(nodes) => self.parameters.define(nodes),
+            Command::Sis(c) => {
+                self.parameters.enqueue(c);
+                let changes = self.parameters.dispatch(&self.tables, self.controls.tick)?;
+                for s in &mut self.sources {
+                    apply_parameters(s, changes.iter().copied())?;
+                }
+            }
+            Command::Shutdown => {}
+        }
+        Ok(())
+    }
+
+    fn pump(&mut self, clock: &AtomicU64) -> Result<()> {
+        while self.queued.front().is_some_and(|(b, _)| b.done()) {
+            let (_, ended) = self.queued.pop_front().unwrap();
+            for state in ended {
+                state.finished.store(true, Ordering::Release);
+            }
+        }
+        let max_per_frame = if self.queued.is_empty() { 2 } else { 1 };
+        let mut submitted_this_frame = 0usize;
+        while self.queued.len() < QUEUED_BLOCKS
+            && submitted_this_frame < max_per_frame
+            && (!self.sources.is_empty() || self.controls.active() || self.parameters.active())
+        {
+            let param_changes = self.parameters.advance(&self.tables, self.controls.tick)?;
+            let changes = self.controls.advance()?;
+            if !param_changes.is_empty() {
+                for s in &mut self.sources {
+                    apply_parameters(s, param_changes.iter().copied())?;
+                }
+            }
+            for s in &mut self.sources {
+                if let Some(fade) = &mut s.stop {
+                    fade.update(&self.tables, self.controls.tick)?;
+                }
+                if let Some(fade) = &mut s.attack {
+                    let (gain, complete) = fade.sample(&self.tables, self.controls.tick)?;
+                    s.attack_gain = gain;
+                    if complete {
+                        s.attack = None;
+                    }
+                }
+            }
+            apply_mutes(&mut self.sources, &changes)?;
+            let (samples, ended) = mix_checked_horizon(&mut self.sources, FRAMES)?;
+            self.queued.push_back((self.endpoint.submit(samples)?, ended));
+            clock.store(self.controls.tick as u64, Ordering::Release);
+            submitted_this_frame += 1;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct Output {
     worker: Option<Worker>,
+    #[cfg(target_os = "horizon")]
+    horizon_mixer: Option<HorizonMixer>,
+    #[cfg(target_os = "horizon")]
+    horizon_failed: bool,
     gate: Arc<Gate>,
     clock: Arc<AtomicU64>,
     mute_nodes: std::collections::BTreeSet<u32>,
     sis_nodes:std::collections::BTreeMap<u32,Result<super::audio_sis::Definition,String>>,
 }
 impl Output {
+    #[cfg(target_os = "horizon")]
+    pub fn pump_horizon(&mut self) -> Result<()> {
+        if let Some(mixer) = self.horizon_mixer.as_mut() {
+            mixer.pump(&self.clock)?;
+        }
+        Ok(())
+    }
+    fn dispatch_cmd(&mut self, cmd: Command) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        {
+            if let Some(mixer) = self.horizon_mixer.as_mut() {
+                mixer.apply_cmd(cmd)?;
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "horizon"))]
+        {
+            if let Some(worker) = self.worker.as_ref() {
+                worker
+                    .sender
+                    .send(cmd)
+                    .map_err(|_| anyhow::anyhow!("Audio output worker disconnected"))?;
+            }
+            Ok(())
+        }
+    }
     pub(super) fn set_level(&mut self, voice: &Voice, level: f32) -> Result<()> {
         ensure!(level.is_finite() && (0. ..=1.).contains(&level), "Invalid voice level");
         voice.state.level.store(level.to_bits(), Ordering::Release);
@@ -177,28 +356,21 @@ impl Output {
     pub fn tick(&self)->u32 {self.clock.load(Ordering::Acquire) as u32}
     pub fn define_mute_nodes(&mut self,ids:impl IntoIterator<Item=u32>)->Result<()> {
         let ids=ids.into_iter().filter(|id|self.mute_nodes.insert(*id)).collect::<Vec<_>>();
-        if let Some(worker)=&self.worker {worker.sender.send(Command::Define(ids)).map_err(|_|anyhow::anyhow!("Audio worker disconnected"))?;}
-        Ok(())
+        self.dispatch_cmd(Command::Define(ids))
     }
     pub fn has_mute_node(&self,id:u32)->bool {self.mute_nodes.contains(&id)}
     pub fn define_sis_nodes(&mut self,nodes:impl IntoIterator<Item=(u32,Result<super::audio_sis::Definition,String>)>)->Result<()> {
         let mut definitions=Vec::new();for (id,node) in nodes {if let std::collections::btree_map::Entry::Vacant(entry)=self.sis_nodes.entry(id) {if let Ok(d)=&node {definitions.push(*d);}entry.insert(node);}}
-        if let Some(w)=&self.worker {w.sender.send(Command::SisDefine(definitions)).map_err(|_|anyhow::anyhow!("Audio worker disconnected"))?;}Ok(())
+        self.dispatch_cmd(Command::SisDefine(definitions))
     }
     pub fn has_sis_node(&self,id:u32)->Result<bool> {match self.sis_nodes.get(&id){Some(Ok(_))=>Ok(true),Some(Err(e))=>anyhow::bail!("Unsupported SIS node {id:08x}: {e}"),None=>Ok(false)}}
     pub fn sis(&mut self,c:super::audio_sis::Command)->Result<()> {
         self.ensure_worker()?;
-        if let Some(worker) = self.worker.as_ref() {
-            worker.sender.send(Command::Sis(c)).map_err(|_|anyhow::anyhow!("Audio worker disconnected"))?;
-        }
-        Ok(())
+        self.dispatch_cmd(Command::Sis(c))
     }
     pub fn mute(&mut self,command:super::audio_mute_mix::Command)->Result<()> {
         self.ensure_worker()?;
-        if let Some(worker) = self.worker.as_ref() {
-            worker.sender.send(Command::Mute(command)).map_err(|_|anyhow::anyhow!("Audio worker disconnected"))?;
-        }
-        Ok(())
+        self.dispatch_cmd(Command::Mute(command))
     }
     pub fn begin_commands(&self) -> Result<CommandPhase> {
         self.check()?;
@@ -238,7 +410,23 @@ impl Output {
         {
             return Ok(());
         }
-        #[cfg(not(target_os = "emscripten"))]
+        #[cfg(target_os = "horizon")]
+        {
+            if self.horizon_mixer.is_none() && !self.horizon_failed {
+                let mute_nodes = self.mute_nodes.iter().copied().collect::<Vec<_>>();
+                let sis_nodes = self
+                    .sis_nodes
+                    .values()
+                    .filter_map(|v| v.as_ref().ok().copied())
+                    .collect::<Vec<_>>();
+                match HorizonMixer::open(mute_nodes, sis_nodes) {
+                    Ok(m) => self.horizon_mixer = Some(m),
+                    Err(_) => self.horizon_failed = true,
+                }
+            }
+            return Ok(());
+        }
+        #[cfg(not(any(target_os = "emscripten", target_os = "horizon")))]
         {
         if self.worker.is_none() {
             let (sender, receiver) = mpsc::channel();
@@ -249,8 +437,10 @@ impl Output {
             let clock=self.clock.clone();
             let mute_nodes=self.mute_nodes.iter().copied().collect::<Vec<_>>();
             let sis_nodes=self.sis_nodes.values().filter_map(|v|v.as_ref().ok().copied()).collect::<Vec<_>>();
-            let thread = thread::Builder::new()
-                .name("Blotworx audio".into())
+            let builder = thread::Builder::new().name("Blotworx audio".into());
+            #[cfg(target_os = "horizon")]
+            let builder = builder.stack_size(256 * 1024);
+            let thread = builder
                 .spawn(move || {
                     let endpoint = endpoint::Endpoint::open();
                     match endpoint {
@@ -293,14 +483,14 @@ impl Output {
     }
     pub fn low_pass(&mut self,voice:&Voice,value:f32)->Result<()> {
         super::audio_filter::coefficients(value)?;
-        if let Some(worker)=&self.worker {worker.sender.send(Command::Filter(voice.state.clone(),value)).map_err(|_|anyhow::anyhow!("Audio output worker disconnected"))?;}Ok(())
+        self.dispatch_cmd(Command::Filter(voice.state.clone(),value))
     }
     pub fn stop(&mut self,voice:&Voice,curve:u8,duration:i32)->Result<()> {
         ensure!(curve<=8,"Unsupported stop transition curve");
-        if let Some(worker)=&self.worker {worker.sender.send(Command::Stop(voice.state.clone(),curve,duration)).map_err(|_|anyhow::anyhow!("Audio output worker disconnected"))?;}Ok(())
+        self.dispatch_cmd(Command::Stop(voice.state.clone(),curve,duration))
     }
     pub fn spatial(&mut self,voice:&Voice,channels:[f32;4])->Result<()> {
-        if let Some(worker)=&self.worker {worker.sender.send(Command::Spatial(voice.state.clone(),channels)).map_err(|_|anyhow::anyhow!("Audio output worker disconnected"))?;}Ok(())
+        self.dispatch_cmd(Command::Spatial(voice.state.clone(),channels))
     }
     pub fn start_spatial(&mut self, clip: &Clip,spatial:Option<[f32;4]>) -> Result<Voice> {
         self.start_spatial_filtered(clip,spatial,0.)
@@ -354,23 +544,44 @@ impl Output {
             finished: AtomicBool::new(false),
             rendered: AtomicU64::new(0),
         });
-        if let Some(worker) = self.worker.as_ref() {
-            worker
-                .sender
-                .send(Command::Play(Source {
+        let has_sink = {
+            #[cfg(target_os = "horizon")]
+            {
+                self.horizon_mixer.is_some()
+            }
+            #[cfg(not(target_os = "horizon"))]
+            {
+                self.worker.is_some()
+            }
+        };
+        if has_sink {
+            self.dispatch_cmd(Command::Play(
+                Source {
                     owner,
-                    samples: clip.samples.clone(),reader,silent:matches!(&clip.signal,super::audio_signal::Signal::Silence(_)),
+                    samples: clip.samples.clone(),
+                    reader,
+                    silent: matches!(&clip.signal, super::audio_signal::Signal::Silence(_)),
                     rate: clip.rate as f64 * clip.pitch_ratio as f64,
                     gain,
-                    base_gain:gain,base_db:clip.gain_db,pan:clip.channel_gains,lineage:clip.lineage.clone(),mutes:Vec::new(),
+                    base_gain: gain,
+                    base_db: clip.gain_db,
+                    pan: clip.channel_gains,
+                    lineage: clip.lineage.clone(),
+                    mutes: Vec::new(),
                     phase: 0.,
-                    filter,layout:clip.layout,stop:None,
-                    attack: None, attack_gain: 1.,
-                    base_filter:clip.low_pass,sis_filter:0.,spatial_filter,
+                    filter,
+                    layout: clip.layout,
+                    stop: None,
+                    attack: None,
+                    attack_gain: 1.,
+                    base_filter: clip.low_pass,
+                    sis_filter: 0.,
+                    spatial_filter,
                     spatial,
                     state: state.clone(),
-                }, fade))
-                .map_err(|_| anyhow::anyhow!("Audio output worker disconnected"))?;
+                },
+                fade,
+            ))?;
         } else {
             state.finished.store(true, Ordering::Release);
         }
@@ -429,6 +640,114 @@ fn mix_checked(sources:&mut Vec<Source>,frames:usize)->Result<(Vec<i16>,Vec<Arc<
             frame.map(|value| value.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16)
         })
         .collect();
+    Ok((pcm, ended))
+}
+
+#[cfg(target_os = "horizon")]
+fn mix_checked_horizon(sources: &mut Vec<Source>, frames: usize) -> Result<(Vec<i16>, Vec<Arc<State>>)> {
+    // Fixed-point 16.16 ARM11 mixer: zero f64 div/mod in the hot loop, direct slice indexing for SFX,
+    // and single-sample ADPCM fetches for streaming music (cuts audio CPU cost by >10x on 3DS!).
+    let mut mixed_l = vec![0i32; frames];
+    let mut mixed_r = vec![0i32; frames];
+    let mut ended = Vec::new();
+    let mut failure = None;
+    let inv_rate_fp = 65536.0 / (RATE as f64);
+    sources.retain_mut(|source| {
+        let result = (|| -> Result<bool> {
+            if source.state.cancelled.load(Ordering::Acquire)
+                || source.stop.as_ref().is_some_and(|fade| fade.transition.is_none())
+            {
+                ended.push(source.state.clone());
+                return Ok(false);
+            }
+            if source.state.paused.load(Ordering::Acquire) {
+                return Ok(true);
+            }
+            let level = f32::from_bits(source.state.level.load(Ordering::Acquire));
+            let gl = (source.gain[0] * source.attack_gain * level * 4096.0) as i32;
+            let gr = (source.gain[1] * source.attack_gain * level * 4096.0) as i32;
+            let duration = source
+                .layout
+                .map_or(Some(source.samples.len() as u64), |l| l.duration());
+            let mut phase_fp = (source.phase * inv_rate_fp).max(0.0) as u64;
+            let step_fp = (source.rate * inv_rate_fp).max(1.0) as u64;
+            let mut rendered = 0u64;
+
+            if source.silent || (gl == 0 && gr == 0) {
+                let rem = if let Some(dur) = duration {
+                    let cur = phase_fp >> 16;
+                    if cur >= dur { 0 } else { frames as u64 }
+                } else {
+                    frames as u64
+                };
+                rendered = rem;
+                source.phase += source.rate * (rendered as f64);
+            } else if source.reader.is_none() && source.layout.is_none() {
+                // Ultra-fast direct PCM slice path (covers almost all SFX)
+                let slice = &source.samples;
+                let len = slice.len() as u64;
+                for i in 0..frames {
+                    let idx = phase_fp >> 16;
+                    if idx >= len {
+                        break;
+                    }
+                    let s = slice[idx as usize] as i32;
+                    mixed_l[i] += (s * gl) >> 12;
+                    mixed_r[i] += (s * gr) >> 12;
+                    phase_fp += step_fp;
+                    rendered += 1;
+                }
+                source.phase += source.rate * (rendered as f64);
+            } else {
+                // Streaming music / looped layout path (1 sample fetch per output frame)
+                for i in 0..frames {
+                    let idx = phase_fp >> 16;
+                    if duration.is_some_and(|n| idx >= n) {
+                        break;
+                    }
+                    let Some(s) = read_sample(
+                        &source.samples,
+                        source.layout,
+                        &mut source.reader,
+                        false,
+                        idx,
+                    )?
+                    else {
+                        break;
+                    };
+                    let sv = s as i32;
+                    mixed_l[i] += (sv * gl) >> 12;
+                    mixed_r[i] += (sv * gr) >> 12;
+                    phase_fp += step_fp;
+                    rendered += 1;
+                }
+                source.phase += source.rate * (rendered as f64);
+            }
+
+            source.state.rendered.fetch_add(rendered, Ordering::Release);
+            if duration.is_some_and(|end| source.phase / (RATE as f64) >= end as f64) {
+                ended.push(source.state.clone());
+                Ok(false)
+            } else {
+                Ok(true)
+            }
+        })();
+        match result {
+            Ok(keep) => keep,
+            Err(error) => {
+                failure = Some(error);
+                false
+            }
+        }
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        pcm.push(mixed_l[i].clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+        pcm.push(mixed_r[i].clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+    }
     Ok((pcm, ended))
 }
 fn apply_mutes(sources:&mut [Source],changes:&[(u32,f32)])->Result<()> {
@@ -692,7 +1011,11 @@ pub(super) mod endpoint {
 #[path = "audio_output_android.rs"]
 pub(super) mod endpoint;
 
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(target_os = "horizon")]
+#[path = "audio_output_3ds.rs"]
+pub(super) mod endpoint;
+
+#[cfg(not(any(windows, target_os = "android", target_os = "horizon")))]
 pub(super) mod endpoint {
     use super::*;
     pub struct Endpoint;

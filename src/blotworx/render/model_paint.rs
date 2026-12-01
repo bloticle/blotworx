@@ -47,6 +47,8 @@ pub(super) fn initialize_range(
         range.start <= range.end && range.end <= world.entities.len(),
         "Invalid model paint initialization range"
     );
+    #[cfg(target_os = "horizon")]
+    let _ = (files, shaders, sources, textures, templates);
     for entity in range {
         let owner = &world.entities[entity];
         if owner.jigsaw_asset.is_some() || world.model_paint.contains_key(&entity) {
@@ -116,6 +118,7 @@ pub(super) fn initialize_range(
         if indices.is_empty() {
             continue;
         }
+        #[cfg(not(target_os = "horizon"))]
         if templates.is_empty() {
             *templates = super::jigsaw_effects::templates(files)?;
         }
@@ -137,43 +140,66 @@ pub(super) fn initialize_range(
             let mut sketch = original.clone();
             let mut bindings = bindings.as_ref().clone();
             bindings.shader = Some(super::jigsaw_material::sketch_shader(false, alpha).into());
-            let program_result = if bindings.textures.iter().any(|t| t.slot == 0) {
-                shaders.program(bindings.shader.as_ref().unwrap()).map_err(|e| format!("{e:#}"))
-            } else {
-                material::prepare(&bindings, sources, false)
-            };
-            match program_result.and_then(|program| {
-                material::images(&program, &bindings, files, textures).map(|images| (program, images))
-            }) {
-                Ok((program, images)) => {
-                    sketch.material_images = std::sync::Arc::new(images);
-                    sketch.preview = Some(Ok(program));
+            #[cfg(not(target_os = "horizon"))]
+            {
+                let program_result = if bindings.textures.iter().any(|t| t.slot == 0) {
+                    shaders.program(bindings.shader.as_ref().unwrap()).map_err(|e| format!("{e:#}"))
+                } else {
+                    material::prepare(&bindings, sources, false)
+                };
+                match program_result.and_then(|program| {
+                    material::images(&program, &bindings, files, textures).map(|images| (program, images))
+                }) {
+                    Ok((program, images)) => {
+                        sketch.material_images = std::sync::Arc::new(images);
+                        sketch.preview = Some(Ok(program));
+                    }
+                    Err(error) => {
+                        world.report.diagnostics.push(format!(
+                            "Whole-model sketch material {} draw {index}: {error}",
+                            owner.name
+                        ));
+                        sketch.material_images = std::sync::Arc::new(Vec::new());
+                        sketch.preview = Some(Err(error));
+                    }
                 }
-                Err(error) => {
-                    world.report.diagnostics.push(format!(
-                        "Whole-model sketch material {} draw {index}: {error}",
-                        owner.name
-                    ));
-                    sketch.material_images = std::sync::Arc::new(Vec::new());
-                    sketch.preview = Some(Err(error));
-                }
+            }
+            #[cfg(target_os = "horizon")]
+            {
+                sketch.material_images = std::sync::Arc::new(Vec::new());
+                sketch.preview = Some(Err(String::new()));
             }
             sketch.material = Some(Arc::new(bindings));
             sketch.material_registers = None;
             // Transition preparation is independent of initial state loading.
             // Retain the authored endpoint and timing if a visual transition
             // cannot be composed. Collision and level events still advance.
+            #[cfg(not(target_os = "horizon"))]
             let transition =
                 super::jigsaw_effects::prepare(&original, alpha, templates, files, textures)
                     .with_context(|| format!("Whole-model transition {} draw {index}", owner.name))
                     .map_err(|error| format!("{error:#}"));
+            #[cfg(not(target_os = "horizon"))]
             if let Err(error) = &transition {
                 world.report.diagnostics.push(error.clone());
             }
+            #[cfg(target_os = "horizon")]
+            let transition = Err(String::new());
             model.transitions.insert(index, transition);
             model.alpha.insert(index, alpha);
             if !painted {
-                world.draws[index] = sketch.clone();
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    world.draws[index] = sketch.clone();
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    let draw = &mut world.draws[index];
+                    draw.preview = sketch.preview.clone();
+                    draw.material = sketch.material.clone();
+                    draw.material_images = sketch.material_images.clone();
+                    draw.material_registers = sketch.material_registers;
+                }
                 world.sketch_draws.insert(index);
             }
             model.states.insert(index, [original, sketch]);
@@ -182,6 +208,7 @@ pub(super) fn initialize_range(
             world.collision.set_owner_solid(body, painted)?;
             world.model_paint_owners.insert(body, entity);
         }
+        #[cfg(not(target_os = "horizon"))]
         world
             .report
             .geometry

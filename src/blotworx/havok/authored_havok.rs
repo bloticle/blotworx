@@ -1299,24 +1299,55 @@ impl Runtime {
         world: &World,
         draws: &mut [crate::render_support::viewport3d::GpuDrawCommand],
     ) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        let (player_pos, frame_parity) = {
+            static FRAME_PARITY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let p = world
+                .entities
+                .get(world.player_entity)
+                .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+                .unwrap_or([0.0; 3]);
+            (p, FRAME_PARITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        };
         for (&entity, instance) in &self.instances {
             if !world.entity_scene_active(entity) || world.hidden_entities.contains(&entity) {
                 continue;
             }
-            let pose = super::skin::model_pose(&instance.actor.playback.pose, &[])?;
             let runtime = &world.entities[entity];
             let meshes = &self.models[&instance.model];
             let mut frame = instance.skin_frame.borrow_mut();
-            if frame.pose != pose || frame.meshes.len() != meshes.len() {
-                let skinned = meshes.iter().map(|mesh| {
-                    let skin = world.skins[&instance.model].iter()
-                        .find(|skin| skin.block == mesh.block).context("Actor skin disappeared")?;
-                    let palette = super::skin::palette_from_model_pose(skin, &pose)?;
-                    super::skin::render_skinned_pose(skin,&palette,&mesh.vertices,&mesh.positions,&mesh.normals,&mesh.sources,mesh.transform)
-                        .map(super::clip_preview::SkinnedMesh::new)
-                }).collect::<Result<Vec<_>>>()?;
-                frame.pose = pose;
-                frame.meshes = skinned;
+            #[cfg(target_os = "horizon")]
+            let skip_reskin = if frame.meshes.len() == meshes.len() {
+                let dx = runtime.transform[12] - player_pos[0];
+                let dy = runtime.transform[13] - player_pos[1];
+                let dz = runtime.transform[14] - player_pos[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                // Smooth locked 15 Hz for nearby NPCs (<=6.5u), 7.5 Hz at 6.5..12u, skip >12u
+                if dist_sq > 12.0 * 12.0 {
+                    true
+                } else if dist_sq > 6.5 * 6.5 {
+                    ((frame_parity as usize + entity) & 3) != 0
+                } else {
+                    ((frame_parity as usize + entity) & 1) != 0
+                }
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "horizon"))]
+            let skip_reskin = false;
+            if !skip_reskin {
+                let pose = super::skin::model_pose(&instance.actor.playback.pose, &[])?;
+                if frame.pose != pose || frame.meshes.len() != meshes.len() {
+                    let skinned = meshes.iter().map(|mesh| {
+                        let skin = world.skins[&instance.model].iter()
+                            .find(|skin| skin.block == mesh.block).context("Actor skin disappeared")?;
+                        let palette = super::skin::palette_from_model_pose(skin, &pose)?;
+                        super::skin::render_skinned_pose(skin,&palette,&mesh.vertices,&mesh.positions,&mesh.normals,&mesh.sources,mesh.transform)
+                            .map(super::clip_preview::SkinnedMesh::new)
+                    }).collect::<Result<Vec<_>>>()?;
+                    frame.pose = pose;
+                    frame.meshes = skinned;
+                }
             }
             for (mesh, skinned) in meshes.iter().zip(&frame.meshes) {
                 for &draw in &runtime.mesh_draws[&(mesh.block as u32)] {

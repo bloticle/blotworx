@@ -405,8 +405,33 @@ impl World {
         Ok(())
     }
     pub(super) fn publish_character_physics(&mut self, dt: f32) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        let (char_tick, player_pos) = {
+            static CHAR_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let p = self
+                .entities
+                .get(self.player_entity)
+                .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+                .unwrap_or([0.0; 3]);
+            (CHAR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed), p)
+        };
         for (&index, result) in &mut self.character_physics {
             let Ok(body) = result else { continue };
+            #[cfg(target_os = "horizon")]
+            if index != self.player_entity {
+                let t = &self.entities[index].transform;
+                let dx = t[12] - player_pos[0];
+                let dy = t[13] - player_pos[1];
+                let dz = t[14] - player_pos[2];
+                let dsq = dx * dx + dy * dy + dz * dz;
+                if dsq > 14.0 * 14.0 {
+                    if ((char_tick as usize + index) & 3) != 0 {
+                        continue;
+                    }
+                } else if ((char_tick as usize + index) & 1) != 0 {
+                    continue;
+                }
+            }
             if !self.collision.owner_in_world(body.owner)? {
                 continue;
             }

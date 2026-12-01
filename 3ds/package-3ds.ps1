@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string] $DkpRoot,
     [Parameter(Mandatory)][string] $OutputDirectory,
     [string] $PrebuiltElf,
-    [switch] $Release
+    [switch] $Release,
+    [switch] $FastDev
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,14 +89,19 @@ if ($PrebuiltElf -and (Test-Path -LiteralPath $PrebuiltElf)) {
         "-C", "link-arg=-lctru",
         "-C", "link-arg=-lstdc++"
     )
-    # Note: do not pass -C strip=symbols here; 3dsx.specs uses --emit-relocs, which GNU ld
-    # rejects when combined with --strip-all. 3dsxtool and makerom strip symbols when packaging.
+    # Note: 3dsx.specs uses --emit-relocs, which GNU ld rejects when combined with --strip-all.
+    # Explicitly override profile.release.strip so Cargo never passes --strip-all; 3dsxtool/makerom strip on package.
     $env:CARGO_ENCODED_RUSTFLAGS = $rustFlagsList -join $sep
 
     Push-Location $root
     try {
         $cargoArgs = @('+nightly', 'build')
-        if ($Release) { $cargoArgs += '--release' }
+        if ($Release) {
+            $cargoArgs += @('--release', '--config', 'profile.release.strip=false')
+            if ($FastDev) {
+                $cargoArgs += @('--config', 'profile.release.lto=false', '--config', 'profile.release.codegen-units=16', '--config', 'profile.release.opt-level=2')
+            }
+        }
         $cargoArgs += @('--no-default-features', '--bin', 'blotworx', '-Z', 'build-std=std,panic_abort', '--target', 'armv6k-nintendo-3ds')
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw 'Rust armv6k-nintendo-3ds build failed.' }

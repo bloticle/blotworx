@@ -213,6 +213,7 @@ impl World {
             }
             let identity = key(&file.path);
             if identity.ends_with(".nif") || identity.ends_with(".nif_wii") {
+                #[cfg(not(target_os = "horizon"))]
                 for material in store.particle_files(&file.data)? {
                     if loaded.insert(key(&material.path)) {
                         files.push(material);
@@ -241,7 +242,10 @@ impl World {
             ID::new(0),
             source.version.clone(),
         );
+        #[cfg(not(target_os = "horizon"))]
         let sources = material_preview::native_sources(&self.asset_context, &files);
+        #[cfg(target_os = "horizon")]
+        let sources = Default::default();
         let mut batch = scene_import::Batch::default();
         batch.textures = self.texture_cache.clone();
         batch.geometry_cache = self.scene_geometry_cache.clone();

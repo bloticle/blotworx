@@ -4568,7 +4568,8 @@ impl Hose {
             n.version,
             n.user_version
         );
-        let mut textures = HashMap::new();
+        #[cfg_attr(target_os = "horizon", allow(unused_mut))]
+        let mut textures: HashMap<String, Option<crate::render_support::viewport3d::DecodedImage>> = HashMap::new();
         let mut layers = Vec::new();
         let mut warnings = Vec::new();
         for (index, block) in n.blocks.iter().enumerate() {
@@ -4948,7 +4949,11 @@ impl Hose {
                     "Missing hose texture {:?}",
                     surface.texture
                 );
+                #[cfg_attr(target_os = "horizon", allow(unused_mut))]
                 let mut images = Vec::new();
+                #[cfg(target_os = "horizon")]
+                let program: Option<Result<Arc<material_preview::Program>, String>> = None;
+                #[cfg(not(target_os = "horizon"))]
                 let program = if pc {
                     ensure!(material.shader.is_some(), "Missing native PC particle material");
                     None
@@ -5840,32 +5845,41 @@ impl Ribbon {
                 }
             }
         }
-        let shader = format!(
-            "{}.r3mt",
-            material
-                .shader
-                .as_deref()
-                .context("Missing ribbon shader")?
-        );
-        let source = files
-            .iter()
-            .rev()
-            .find(|f| {
-                f.path
-                    .replace('\\', "/")
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&shader))
-            })
-            .context("Missing ribbon shader source")?;
-        let text = std::str::from_utf8(&source.data)?;
-        let program = Arc::new(if moving {
-            material_preview::compile_native_with_registers(text, &material, &registers)?
-        } else {
-            material_preview::compile_with_registers(text, false, &registers)?
-        });
-        let images = material_preview::images(&program, &material, files, &mut HashMap::new())
-            .map_err(anyhow::Error::msg)?;
+        #[cfg(not(target_os = "horizon"))]
+        let (preview, images) = {
+            let shader = format!(
+                "{}.r3mt",
+                material
+                    .shader
+                    .as_deref()
+                    .context("Missing ribbon shader")?
+            );
+            let source = files
+                .iter()
+                .rev()
+                .find(|f| {
+                    f.path
+                        .replace('\\', "/")
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(&shader))
+                })
+                .context("Missing ribbon shader source")?;
+            let text = std::str::from_utf8(&source.data)?;
+            let program = Arc::new(if moving {
+                material_preview::compile_native_with_registers(text, &material, &registers)?
+            } else {
+                material_preview::compile_with_registers(text, false, &registers)?
+            });
+            let images = material_preview::images(&program, &material, files, &mut HashMap::new())
+                .map_err(anyhow::Error::msg)?;
+            (Some(Ok(program)), images)
+        };
+        #[cfg(target_os = "horizon")]
+        let (preview, images): (
+            Option<Result<Arc<material_preview::Program>, String>>,
+            Vec<material_preview::MaterialImage>,
+        ) = (None, Vec::new());
         let tex = surface
             .texture
             .as_ref()
@@ -5889,7 +5903,7 @@ impl Ribbon {
             material_images: Arc::new(images),
             baked: false,
             baked_error: None,
-            preview: Some(Ok(program)),
+            preview,
             uv_transform: surface.transform,
             material: Some(material),
             sampler: surface.sampler,

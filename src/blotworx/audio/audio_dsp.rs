@@ -15,21 +15,42 @@ impl Decoder {
         let control=context.unwrap_or(bytes[0]);
         let predictor = (control >> 4) as usize;
         ensure!(predictor < 8, "Invalid DSP predictor {predictor}");
-        let scale = 1i64 << (control & 15);
-        let a = self.coefficients[predictor * 2] as i64;
-        let b = self.coefficients[predictor * 2 + 1] as i64;
-        let mut output = [0; 14];
-        for (i, sample) in output.iter_mut().enumerate().take(end).skip(start) {
-            let packed = bytes[1 + i / 2];
-            let nibble = if i % 2 == 0 { packed >> 4 } else { packed & 15 };
-            let signed = ((nibble as i8) << 4) >> 4;
-            let value = (((signed as i64 * scale) << 11)
-                + 1024
-                + a * self.history[0] as i64
-                + b * self.history[1] as i64)
-                >> 11;
-            *sample = value.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-            self.history = [*sample, self.history[0]];
+        let shift = control & 15;
+        let a = self.coefficients[predictor * 2] as i32;
+        let b = self.coefficients[predictor * 2 + 1] as i32;
+        let mut output = [0i16; 14];
+        if shift <= 12 {
+            // Fast 32-bit native ARM11 path (exact bit-identical math, zero 64-bit multiplies!)
+            let scale = 1i32 << shift;
+            let mut h0 = self.history[0] as i32;
+            let mut h1 = self.history[1] as i32;
+            for (i, sample) in output.iter_mut().enumerate().take(end).skip(start) {
+                let packed = bytes[1 + (i >> 1)];
+                let nibble = if (i & 1) == 0 { packed >> 4 } else { packed & 15 };
+                let signed = (((nibble as i8) << 4) >> 4) as i32;
+                let value = (((signed * scale) << 11) + 1024 + a * h0 + b * h1) >> 11;
+                let clamped = value.clamp(i16::MIN as i32, i16::MAX as i32);
+                *sample = clamped as i16;
+                h1 = h0;
+                h0 = clamped;
+            }
+            self.history = [h0 as i16, h1 as i16];
+        } else {
+            let scale = 1i64 << shift;
+            let a64 = a as i64;
+            let b64 = b as i64;
+            for (i, sample) in output.iter_mut().enumerate().take(end).skip(start) {
+                let packed = bytes[1 + i / 2];
+                let nibble = if i % 2 == 0 { packed >> 4 } else { packed & 15 };
+                let signed = ((nibble as i8) << 4) >> 4;
+                let value = (((signed as i64 * scale) << 11)
+                    + 1024
+                    + a64 * self.history[0] as i64
+                    + b64 * self.history[1] as i64)
+                    >> 11;
+                *sample = value.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                self.history = [*sample, self.history[0]];
+            }
         }
         Ok(output)
     }

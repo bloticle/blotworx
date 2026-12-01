@@ -119,6 +119,7 @@ fn main() {
             build.flag("-msimd128").flag("-msse2");
         }
         if horizon {
+            build.define("__3DS__", None);
             build.flag_if_supported("-Wno-incompatible-pointer-types");
         }
     }

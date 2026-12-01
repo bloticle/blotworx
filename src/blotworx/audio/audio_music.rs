@@ -495,12 +495,20 @@ impl Runtime {
         let path_gain: f32 = playing.path.iter().filter(|&&node| node != id).map(|node| playing.graph.nodes[node].gain).sum();
         let root = self.root.as_deref().context("Wii music media root unavailable")?;
         playing.voices.clear();
-        for clip in &segment.clips {
+        #[cfg(target_os = "horizon")]
+        let clip_limit = 1usize;
+        #[cfg(not(target_os = "horizon"))]
+        let clip_limit = segment.clips.len();
+        for clip in segment.clips.iter().take(clip_limit) {
             if let std::collections::btree_map::Entry::Vacant(slot) = self.media.entry(clip.file) {
                 let path = root.join(format!("{}.wav",clip.file));
                 slot.insert(Spec::channels(&path)?.into_iter().map(Arc::new).collect());
             }
             for (channel, spec) in self.media[&clip.file].iter().enumerate() {
+                #[cfg(target_os = "horizon")]
+                if channel > 0 {
+                    continue;
+                }
                 let rate = spec.definition.sample_rate;
                 let frames = |ms: f64| (ms.max(0.) * f64::from(rate) / 1000.).round() as u64;
                 let clip_begin = clip.at.max(beginning);
@@ -510,6 +518,9 @@ impl Runtime {
                 let length = frames(clip_end - clip_begin).min(samples - offset);
                 if length == 0 { continue; }
                 let lead = frames(clip_begin - beginning);
+                #[cfg(target_os = "horizon")]
+                let pan = [0.75, 0.75, 0., 0.];
+                #[cfg(not(target_os = "horizon"))]
                 let pan = if self.media[&clip.file].len() == 1 { [1.,1.,0.,0.] }
                     else if channel == 0 { [1.,0.,0.,0.] } else { [0.,1.,0.,0.] };
                 let clip = Clip {

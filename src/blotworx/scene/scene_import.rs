@@ -975,6 +975,7 @@ impl Batch {
                 baked.validate_entity(entity.link_id.to_u32(), meshes);
                 for (submesh_index, mesh) in meshes.iter().enumerate() {
                     if particle_blocks.is_some_and(|blocks| blocks.contains(&mesh.mesh_index)) {
+                        #[cfg(not(target_os = "horizon"))]
                         report
                             .geometry
                             .push(serde_json::json!({"entity":entity.name,"asset":path,
@@ -1031,6 +1032,7 @@ impl Batch {
                         vertices = geometry_cache.vertex(&geometry_key, &mesh.v_data);
                     }
                     let indices = geometry_cache.indices(&geometry_key, &mesh.indices);
+                    #[cfg_attr(target_os = "horizon", allow(unused_mut))]
                     let mut images = vec![];
                     #[cfg(not(target_os = "horizon"))]
                     let preview = material_preview::prepare(&mesh.material, &sources, has_baked)
@@ -1199,8 +1201,15 @@ impl Batch {
                         }
                     }
                     draws.push(GpuDrawCommand {
-                        shader_time:None,source_attributes: mesh.source_attributes.clone(),
+                        shader_time: None,
+                        #[cfg(not(target_os = "horizon"))]
+                        source_attributes: mesh.source_attributes.clone(),
+                        #[cfg(target_os = "horizon")]
+                        source_attributes: None,
+                        #[cfg(not(target_os = "horizon"))]
                         extra_uvs: mesh.extra_uvs.clone(),
+                        #[cfg(target_os = "horizon")]
+                        extra_uvs: None,
                         projection_bound: None,
                         projected_shadow: false,
                         skybox: false,

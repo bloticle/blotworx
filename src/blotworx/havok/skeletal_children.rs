@@ -384,10 +384,22 @@ impl super::assets::World {
         range: std::ops::Range<usize>,
         strict: bool,
     ) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        let player_only_tick = {
+            static SKEL_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            (SKEL_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 1) != 0
+        };
         let mut pending = self
             .transform_hierarchy
             .iter()
             .filter(|(child, _)| range.contains(child))
+            .filter(|(_, local)| {
+                #[cfg(target_os = "horizon")]
+                if player_only_tick && local.parent != self.player_entity {
+                    return false;
+                }
+                local.socket.is_some()
+            })
             .filter(|(child, _)| self.entity_scene_active(**child))
             .filter_map(|(&child, local)| {
                 local

@@ -798,47 +798,86 @@ pub(crate) fn ensure_nif_cached(
 
     if !loaded_nifs.contains_key(&clean_path) {
         let mut meshes = Vec::new();
-        if let Some(data) = load_nif_bytes(&clean_path, pak_files) {
-            if let Ok(nif) = NifFile::load_bytes(&data) {
-                if let Ok(scene) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::nif::build_cached_scene(&nif)
-                })) {
-                    for mesh in scene.submeshes {
-                        let mut mn = [f32::INFINITY; 3];
-                        let mut mx = [f32::NEG_INFINITY; 3];
-                        for p in &mesh.positions {
-                            for axis in 0..3 {
-                                mn[axis] = mn[axis].min(p[axis]);
-                                mx[axis] = mx[axis].max(p[axis]);
+        #[cfg(target_os = "horizon")]
+        let bw3m_loaded = {
+            let low = clean_path.to_ascii_lowercase();
+            let k1 = format!("{low}.bw3m");
+            let k2 = format!("{low}_wii.bw3m");
+            if let Some(f) = pak_files.iter().find(|f| {
+                let fp = f.path.replace('\\', "/").to_ascii_lowercase();
+                fp == k1 || fp == k2 || fp.ends_with(&format!("/{k1}")) || fp.ends_with(&format!("/{k2}"))
+            }) {
+                if let Some(decoded) = super::cache_3ds::decode_bw3m(&f.data) {
+                    meshes = decoded;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "horizon"))]
+        let bw3m_loaded = false;
+
+        if !bw3m_loaded {
+            if let Some(data) = load_nif_bytes(&clean_path, pak_files) {
+                if let Ok(nif) = NifFile::load_bytes(&data) {
+                    if let Ok(scene) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        super::nif::build_cached_scene(&nif)
+                    })) {
+                        for mesh in scene.submeshes {
+                            let mut mn = [f32::INFINITY; 3];
+                            let mut mx = [f32::NEG_INFINITY; 3];
+                            for p in &mesh.positions {
+                                for axis in 0..3 {
+                                    mn[axis] = mn[axis].min(p[axis]);
+                                    mx[axis] = mx[axis].max(p[axis]);
+                                }
                             }
+                            #[cfg(not(target_os = "horizon"))]
+                            let normals = Some(
+                                mesh.v_data
+                                    .chunks_exact(12)
+                                    .map(|v| [v[3], v[4], v[5]])
+                                    .collect(),
+                            );
+                            #[cfg(target_os = "horizon")]
+                            let normals = None;
+                            meshes.push(CachedNifMesh {
+                                #[cfg(not(target_os = "horizon"))]
+                                source_attributes: mesh.source_attributes,
+                                #[cfg(target_os = "horizon")]
+                                source_attributes: None,
+                                #[cfg(not(target_os = "horizon"))]
+                                extra_uvs: mesh.extra_uvs,
+                                #[cfg(target_os = "horizon")]
+                                extra_uvs: None,
+                                mesh_index: mesh.mesh_index,
+                                source_indices: mesh.source_indices,
+                                mesh_to_model: mesh.mesh_to_model,
+                                hierarchy_path: mesh.hierarchy_path,
+                                colour_indices: mesh.colour_indices,
+                                colour_count: mesh.colour_count,
+                                uv_transform: mesh.uv_transform,
+                                material: mesh.material,
+                                sampler: mesh.sampler,
+                                #[cfg(not(target_os = "horizon"))]
+                                positions: mesh.positions,
+                                #[cfg(target_os = "horizon")]
+                                positions: Vec::new(),
+                                normals,
+                                #[cfg(not(target_os = "horizon"))]
+                                uvs: mesh.uvs,
+                                #[cfg(target_os = "horizon")]
+                                uvs: None,
+                                indices: mesh.indices,
+                                texture_name: mesh.texture_name,
+                                aabb_min: mn,
+                                aabb_max: mx,
+                                v_data: mesh.v_data,
+                            });
                         }
-                        let normals = Some(
-                            mesh.v_data
-                                .chunks_exact(12)
-                                .map(|v| [v[3], v[4], v[5]])
-                                .collect(),
-                        );
-                        meshes.push(CachedNifMesh {
-                            source_attributes: mesh.source_attributes,
-                            extra_uvs: mesh.extra_uvs,
-                            mesh_index: mesh.mesh_index,
-                            source_indices: mesh.source_indices,
-                            mesh_to_model: mesh.mesh_to_model,
-                            hierarchy_path: mesh.hierarchy_path,
-                            colour_indices: mesh.colour_indices,
-                            colour_count: mesh.colour_count,
-                            uv_transform: mesh.uv_transform,
-                            material: mesh.material,
-                            sampler: mesh.sampler,
-                            positions: mesh.positions,
-                            normals,
-                            uvs: mesh.uvs,
-                            indices: mesh.indices,
-                            texture_name: mesh.texture_name,
-                            aabb_min: mn,
-                            aabb_max: mx,
-                            v_data: mesh.v_data,
-                        });
                     }
                 }
             }

@@ -553,6 +553,16 @@ impl World {
                 return Ok(());
             }
         }
+        #[cfg(target_os = "horizon")]
+        let (rot_tick, player_pos) = {
+            static ROT_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let p = self
+                .entities
+                .get(self.player_entity)
+                .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+                .unwrap_or([0.0; 3]);
+            (ROT_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed), p)
+        };
         for (&(entity, id), instance) in &mut self.rotators {
             if self.removed_entities.contains(&entity)
                 || !self.scene_resources.is_active(&self.entities[entity].scene)
@@ -563,6 +573,31 @@ impl World {
                 continue;
             }
             let runtime = &self.entities[entity];
+            #[cfg(target_os = "horizon")]
+            let rot_dt = {
+                let dx = runtime.transform[12] - player_pos[0];
+                let dy = runtime.transform[13] - player_pos[1];
+                let dz = runtime.transform[14] - player_pos[2];
+                let dsq = dx * dx + dy * dy + dz * dz;
+                if dsq > 16.0 * 16.0 {
+                    if ((rot_tick as usize + entity) & 7) != 0 {
+                        continue;
+                    }
+                    dt * 8.0
+                } else if dsq > 10.0 * 10.0 {
+                    if ((rot_tick as usize + entity) & 3) != 0 {
+                        continue;
+                    }
+                    dt * 4.0
+                } else {
+                    if ((rot_tick as usize + entity) & 1) != 0 {
+                        continue;
+                    }
+                    dt * 2.0
+                }
+            };
+            #[cfg(not(target_os = "horizon"))]
+            let rot_dt = dt;
             let component = runtime
                 .components
                 .iter()
@@ -618,7 +653,7 @@ impl World {
             };
             let mut step = instance
                 .state
-                .tick(parameters(component)?, dt, false, target)?;
+                .tick(parameters(component)?, rot_dt, false, target)?;
             //3b3768 returns zero delta with the requested-angle slot still
             //containing angle+freeDelta. It does not signal target completion.
             if outside_range {
@@ -651,8 +686,41 @@ impl World {
     }
     fn prepare_keyframe_targets(&mut self, dt: f32) -> Result<()> {
         let identity = hk::from_entity([1., 0., 0., 0., 1., 0., 0., 0., 1.], [0.; 3]);
+        #[cfg(target_os = "horizon")]
+        let (kf_tick, player_pos) = {
+            static KF_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let p = self
+                .entities
+                .get(self.player_entity)
+                .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+                .unwrap_or([0.0; 3]);
+            (KF_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed), p)
+        };
         for &source in self.dynamic_runtime_sources.keys() {
             let entity_index = self.dynamic_bodies[source].entity;
+            #[cfg(target_os = "horizon")]
+            let kf_dt = if self.actors.contains_key(&entity_index) && !self.idle_actors.contains(&entity_index) {
+                dt
+            } else {
+                let t = &self.entities[entity_index].transform;
+                let dx = t[12] - player_pos[0];
+                let dy = t[13] - player_pos[1];
+                let dz = t[14] - player_pos[2];
+                let dsq = dx * dx + dy * dy + dz * dz;
+                if dsq > 18.0 * 18.0 {
+                    if ((kf_tick as usize + entity_index) & 7) != 0 {
+                        continue;
+                    }
+                    dt * 8.0
+                } else {
+                    if ((kf_tick as usize + entity_index) & 1) != 0 {
+                        continue;
+                    }
+                    dt * 2.0
+                }
+            };
+            #[cfg(not(target_os = "horizon"))]
+            let kf_dt = dt;
             let targets = self.dynamic_constructions[&source]
                 .node_bindings
                 .iter()
@@ -701,7 +769,7 @@ impl World {
                     body.linear_velocity().map(f32::to_bits),
                     body.angular_velocity().map(f32::to_bits),
                 );
-                body.update_target(target[12..16].try_into().unwrap(), q, 1. / dt, |body| {
+                body.update_target(target[12..16].try_into().unwrap(), q, 1. / kf_dt, |body| {
                     world.wake_simulation_body(
                         *body.shapes.first().context("Keyframe shape missing")?,
                     )

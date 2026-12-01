@@ -307,6 +307,16 @@ impl World {
     }
 
     pub(super) fn advance_triggers(&mut self, position: [f32; 3], delta: f32) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        let delta = {
+            static TRIG_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let t = TRIG_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Run trigger scan at 5 Hz on 3DS (still fires delayed pending outputs immediately if any)
+            if (t % 6) != 0 && self.triggers.pending.is_empty() {
+                return Ok(());
+            }
+            delta * 6.0
+        };
         self.suspend_inactive_trigger_overlaps();
         let mut state = std::mem::take(&mut self.triggers);
         let previous_player_position = state.previous_player_position.replace(position);
@@ -334,6 +344,30 @@ impl World {
             for entity in 0..self.entities.len() {
                 if self.removed_entities.contains(&entity) || !self.entity_scene_active(entity) {
                     continue;
+                }
+                let has_trigger = self.entities[entity].components.iter().any(|c| {
+                    matches!(
+                        c.class_name.as_str(),
+                        "TriggerVolumeComponent"
+                            | "TriggerPlaneComponent"
+                            | "TriggerDamageComponent"
+                    )
+                });
+                if !has_trigger {
+                    continue;
+                }
+                #[cfg(target_os = "horizon")]
+                {
+                    // Skip faraway triggers (>26u from Mickey) unless Mickey was already tracked inside them
+                    let t = &self.entities[entity].transform;
+                    let dx = t[12] - position[0];
+                    let dy = t[13] - position[1];
+                    let dz = t[14] - position[2];
+                    if dx * dx + dy * dy + dz * dz > 20.0 * 20.0
+                        && !state.visits.iter().any(|((e, _), v)| *e == entity && v.inside)
+                    {
+                        continue;
+                    }
                 }
                 let triggers = self.entities[entity]
                     .components

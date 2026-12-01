@@ -1620,6 +1620,7 @@ impl World {
             if !sound.is_empty() {
                 self.post_audio_from_game(entity, &sound);
             }
+            #[cfg(not(target_os = "horizon"))]
             if !effect.is_empty() {
                 if let Err(error) = self.start_one_shot_effect(entity, &effect) {
                     self.report.diagnostics.push(format!("Death effect {} -> {effect}: {error:#}", self.entities[entity].name));
@@ -2575,6 +2576,14 @@ impl World {
                 },
             ];
             let _ = self.receive_combat(target, &emissions);
+            if self.model_paint.contains_key(&target) {
+                let _ = self.change_whole_model_paint(
+                    target,
+                    ink == super::brush::Ink::Paint,
+                    origin,
+                    true,
+                );
+            }
         }
         Ok(())
     }
@@ -3087,12 +3096,42 @@ impl World {
                 };
                 world.deliver_actor_exports(entity,events,unsupported);
             }
+            #[cfg(target_os = "horizon")]
+            let (p_pos, h_tick) = {
+                static HAVOK_STEP_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let p = world
+                    .entities
+                    .get(world.player_entity)
+                    .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+                    .unwrap_or([0.0; 3]);
+                (p, HAVOK_STEP_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            };
             for entity in world.authored_havok.active_entities(|entity| {
                 !world.removed_entities.contains(&entity)
                     && world.entity_scene_active(entity)
                     && (world.authored_havok.animate_when_thinned(entity)
                         || world.paint_counters.get(&entity).is_none_or(|c| c.status() != 2))
             }) {
+                #[cfg(target_os = "horizon")]
+                {
+                    let e = &world.entities[entity].transform;
+                    let dx = e[12] - p_pos[0];
+                    let dy = e[13] - p_pos[1];
+                    let dz = e[14] - p_pos[2];
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+                    // Smooth locked 15 Hz within 6.5u (Gremlin Gus/melee), 7.5 Hz for 6.5..11u, 1 Hz beyond 11u on 3DS
+                    if dist_sq > 11.0 * 11.0 {
+                        if ((h_tick as usize + entity) % 30) != 0 {
+                            continue;
+                        }
+                    } else if dist_sq > 6.5 * 6.5 {
+                        if ((h_tick as usize + entity) & 3) != 0 {
+                            continue;
+                        }
+                    } else if ((h_tick as usize + entity) & 1) != 0 {
+                        continue;
+                    }
+                }
                 match world.authored_havok.step_and_export(entity) {
                     Ok((events,unsupported))=>world.deliver_actor_exports(entity,events,unsupported),
                     Err(error)=>{
@@ -3102,6 +3141,7 @@ impl World {
                     },
                 }
             }
+            #[cfg(not(target_os = "horizon"))]
             world.update_skeletal_children(None)?;
             world.launch_ai_projectiles();
             Ok(())
@@ -7336,6 +7376,8 @@ impl World {
         if !std::mem::take(&mut self.scene_requests_prepared_for_models) {
             self.process_scene_request()?;
         }
+        #[cfg(target_os = "horizon")]
+        let t_am_start = super::horizon_3ds::sys_tick();
         self.animation_time = time;
         self.script_clock.advance(delta * self.watch_time_scale());
         self.script_feedback.advance(delta);
@@ -7347,43 +7389,78 @@ impl World {
             .context("Player entity disappeared")?
             .transform[12..15]
             .try_into()?;
-        self.advance_pickup_collection_gates(delta)?;
-        if delta > 0. {
-            self.advance_pickup_overlaps(player_position)?;
+        #[cfg(target_os = "horizon")]
+        let model_tick = {
+            static MODEL_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            MODEL_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.advance_pickup_collection_gates(delta)?;
+            if delta > 0. {
+                self.advance_pickup_overlaps(player_position)?;
+            }
+            self.advance_pickup_attraction(delta)?;
+            self.advance_counter_materials(0..self.entities.len());
         }
-        self.advance_pickup_attraction(delta)?;
-        self.advance_counter_materials(0..self.entities.len());
-        self.advance_counter_lifecycle(delta)?;
-        self.advance_health_lifecycle()?;
+        #[cfg(target_os = "horizon")]
+        {
+            if (model_tick % 3) == 0 {
+                self.advance_pickup_collection_gates(delta * 3.0)?;
+                if delta > 0. {
+                    self.advance_pickup_overlaps(player_position)?;
+                }
+                self.advance_pickup_attraction(delta * 3.0)?;
+            }
+            if (model_tick % 6) == 0 {
+                self.advance_counter_materials(0..self.entities.len());
+            }
+        }
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.advance_counter_lifecycle(delta)?;
+            self.advance_health_lifecycle()?;
+        }
+        #[cfg(target_os = "horizon")]
+        if delta == 0.0 || (model_tick & 3) == 1 {
+            self.advance_counter_lifecycle(if delta == 0.0 { 0.0 } else { delta * 4.0 })?;
+            self.advance_health_lifecycle()?;
+        }
         self.advance_player_death()?;
         // Each GameEvents component performs its first-update dispatch before
         // draining delayed events. Keep callbacks in the real World host so
         // native calls retain their owning entity and can create more actors.
         // Binding order is retained here; native manager-wide ordering remains
         // a separate fidelity gap, rather than being inferred from entity IDs.
-        for owner in self.component_events.owners() {
-            if self.removed_entities.contains(&owner) || !self.entity_scene_active(owner) {
-                continue;
+        #[cfg(target_os = "horizon")]
+        let run_component_events = delta == 0.0 || (model_tick & 3) == 2;
+        #[cfg(not(target_os = "horizon"))]
+        let run_component_events = true;
+        if run_component_events {
+            for owner in self.component_events.owners() {
+                if self.removed_entities.contains(&owner) || !self.entity_scene_active(owner) {
+                    continue;
+                }
+                let disabled =
+                    self.entities[owner]
+                        .components
+                        .iter()
+                        .enumerate()
+                        .any(|(index, component)| {
+                            component.class_name == "GameEventsComponent"
+                                && self
+                                    .component_control
+                                    .disabled
+                                    .get(&owner)
+                                    .and_then(|flags| flags.get(&index))
+                                    == Some(&true)
+                        });
+                if disabled {
+                    continue;
+                }
+                let events = self.component_events.update(owner, time)?;
+                self.execute_component_events(events)?;
             }
-            let disabled =
-                self.entities[owner]
-                    .components
-                    .iter()
-                    .enumerate()
-                    .any(|(index, component)| {
-                        component.class_name == "GameEventsComponent"
-                            && self
-                                .component_control
-                                .disabled
-                                .get(&owner)
-                                .and_then(|flags| flags.get(&index))
-                                == Some(&true)
-                    });
-            if disabled {
-                continue;
-            }
-            let events = self.component_events.update(owner, time)?;
-            self.execute_component_events(events)?;
         }
         self.dispatch_actor_inputs(time);
         let retired = self
@@ -7396,17 +7473,29 @@ impl World {
         for entity in retired {
             self.retire_entity(entity)?;
         }
+        #[cfg(target_os = "horizon")]
+        let t_am0 = super::horizon_3ds::sys_tick();
         self.advance_story_runtime(delta);
-        let active_script_owners: Vec<bool> = self
-            .entities
-            .iter()
-            .map(|e| self.scene_resources.is_active(&e.scene))
-            .collect();
-        let commands = self.with_script_world_host(Self::script_world_api, |scripts| {
-            scripts.advance_active(time, |entity| {
-                active_script_owners.get(entity).copied().unwrap_or(false)
-            })
-        })?;
+        #[cfg(target_os = "horizon")]
+        let run_scripts = delta == 0.0 || (model_tick & 3) == 0;
+        #[cfg(not(target_os = "horizon"))]
+        let run_scripts = true;
+        let commands = if run_scripts {
+            let active_script_owners: Vec<bool> = self
+                .entities
+                .iter()
+                .map(|e| self.scene_resources.is_active(&e.scene))
+                .collect();
+            self.with_script_world_host(Self::script_world_api, |scripts| {
+                scripts.advance_active(time, |entity| {
+                    active_script_owners.get(entity).copied().unwrap_or(false)
+                })
+            })?
+        } else {
+            Vec::new()
+        };
+        #[cfg(target_os = "horizon")]
+        let t_am1 = super::horizon_3ds::sys_tick();
         for command in commands {
             let result = match command {
                 super::actor_scripts::Command::Sequence { entity, name, notify } => {
@@ -7442,13 +7531,20 @@ impl World {
         self.process_entity_cleanup()?;
         self.process_deferred_entity_events()?;
         self.advance_robot_arm_ai(delta)?;
+        #[cfg(not(target_os = "horizon"))]
         self.advance_npc_behaviors(delta)?;
+        #[cfg(target_os = "horizon")]
+        if (model_tick & 1) == 0 {
+            self.advance_npc_behaviors(delta * 2.0)?;
+        }
         self.report.diagnostics.extend(
             self.scripts
                 .errors
                 .drain(..)
                 .map(|error| format!("Game Lua: {error}")),
         );
+        #[cfg(target_os = "horizon")]
+        let t_am2 = super::horizon_3ds::sys_tick();
         let mut failed = Vec::new();
         for (&entity, actor) in &mut self.actors {
             if !self
@@ -7456,6 +7552,10 @@ impl World {
                 .get(entity)
                 .is_some_and(|e| self.scene_resources.is_active(&e.scene))
             {
+                continue;
+            }
+            #[cfg(target_os = "horizon")]
+            if delta > 0.0 && self.idle_actors.contains(&entity) && !actor.world.is_empty() {
                 continue;
             }
             let result = (|| {
@@ -7494,10 +7594,29 @@ impl World {
         for entity in failed {
             self.actors.remove(&entity);
         }
+        #[cfg(target_os = "horizon")]
+        let t_am3 = super::horizon_3ds::sys_tick();
         for (&entity, animation) in &mut self.model_animation {
             let runtime = &self.entities[entity];
             if !self.scene_resources.is_active(&runtime.scene) {
                 continue;
+            }
+            #[cfg(target_os = "horizon")]
+            {
+                let dx = runtime.transform[12] - player_position[0];
+                let dy = runtime.transform[13] - player_position[1];
+                let dz = runtime.transform[14] - player_position[2];
+                let dsq = dx * dx + dy * dy + dz * dz;
+                // Smooth locked 15 Hz for nearby animated props/gears (<=7.5u), 7.5 Hz at 7.5..13u, cull >13u
+                if dsq > 13.0 * 13.0 {
+                    continue;
+                } else if dsq > 7.5 * 7.5 {
+                    if ((model_tick as usize + entity) & 3) != 0 {
+                        continue;
+                    }
+                } else if ((model_tick as usize + entity) & 1) != 0 {
+                    continue;
+                }
             }
             let hierarchy = &self.model_bounds[runtime
                 .model_asset
@@ -7538,13 +7657,29 @@ impl World {
             playback.world =
                 hierarchy.base_world_transforms_with_poses(None, &playback.pose.transforms)?;
         }
+        #[cfg(target_os = "horizon")]
+        let t_am4 = super::horizon_3ds::sys_tick();
         self.advance_entity_lifetimes(delta)?;
         self.advance_named_effects(delta)?;
+        #[cfg(not(target_os = "horizon"))]
         self.advance_scene_particles(delta)?;
         self.advance_spawners(delta)?;
+        #[cfg(not(target_os = "horizon"))]
         self.advance_multi_position_audio();
         self.advance_nif_camera_transition(delta)?;
         self.publish_authored_camera()?;
+        #[cfg(target_os = "horizon")]
+        {
+            let t_am5 = super::horizon_3ds::sys_tick();
+            super::horizon_3ds::record_am_prof([
+                t_am0.wrapping_sub(t_am_start),
+                t_am1.wrapping_sub(t_am0),
+                t_am2.wrapping_sub(t_am1),
+                t_am3.wrapping_sub(t_am2),
+                t_am4.wrapping_sub(t_am3),
+                t_am5.wrapping_sub(t_am4),
+            ]);
+        }
         Ok(())
     }
     #[cfg(any(test, debug_assertions))]
@@ -7575,15 +7710,30 @@ impl World {
                 draws,
             )?;
         }
+        #[cfg(target_os = "horizon")]
+        let player_pos = self
+            .entities
+            .get(self.player_entity)
+            .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+            .unwrap_or([0.0; 3]);
         for (&entity, animation) in &self.model_animation {
             if !self.entity_scene_active(entity) {
                 continue;
+            }
+            let runtime = &self.entities[entity];
+            #[cfg(target_os = "horizon")]
+            {
+                let dx = runtime.transform[12] - player_pos[0];
+                let dy = runtime.transform[13] - player_pos[1];
+                let dz = runtime.transform[14] - player_pos[2];
+                if dx * dx + dy * dy + dz * dz > 20.0 * 20.0 {
+                    continue;
+                }
             }
             // A sequence supplies skeletal/mesh poses. Direct extra-data
             // controllers still drive the material registers and indirect warp.
             let uses_actor_pose = self.actor_playback.as_ref().is_some_and(|p| p.entity == entity)
                 || self.actors.get(&entity).is_some_and(|actor| actor.pose.is_some());
-            let runtime = &self.entities[entity];
             for (&mesh, indices) in &runtime.mesh_draws {
                 if uses_actor_pose || !animation.affected.contains(&mesh) {
                     continue;
@@ -7631,39 +7781,42 @@ impl World {
                             &super::skin::matrix_product(&world, inverse),
                         );
                     }
-                    let morphs = pose
-                        .morphs
-                        .iter()
-                        .filter(|((target, _), _)| *target == mesh)
-                        .collect::<Vec<_>>();
-                    if !morphs.is_empty() {
-                        let (sources, bind) = self
-                            .actor_draw_sources
-                            .get(&index)
-                            .context("Actor morph draw lacks source mapping")?;
-                        let matches = morphs
-                            .into_iter()
-                            .filter(|(_, (first, positions))| {
-                                sources.iter().all(|&source| {
-                                    source >= *first && (source - *first) < positions.len() as u32
-                                })
-                            })
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        let morphs = pose
+                            .morphs
+                            .iter()
+                            .filter(|((target, _), _)| *target == mesh)
                             .collect::<Vec<_>>();
-                        ensure!(
-                            matches.len() == 1,
-                            "Actor morph draw has ambiguous or missing source region"
-                        );
-                        let (_, (first, positions)) = matches[0];
-                        let (vertices, lo, hi) = super::nif_sequence::render_positions(
-                            &draw.v_data,
-                            sources,
-                            *first,
-                            positions,
-                            *bind,
-                        )?;
-                        draw.v_data = Arc::new(vertices);
-                        draw.aabb_min = lo;
-                        draw.aabb_max = hi;
+                        if !morphs.is_empty() {
+                            let (sources, bind) = self
+                                .actor_draw_sources
+                                .get(&index)
+                                .context("Actor morph draw lacks source mapping")?;
+                            let matches = morphs
+                                .into_iter()
+                                .filter(|(_, (first, positions))| {
+                                    sources.iter().all(|&source| {
+                                        source >= *first && (source - *first) < positions.len() as u32
+                                    })
+                                })
+                                .collect::<Vec<_>>();
+                            ensure!(
+                                matches.len() == 1,
+                                "Actor morph draw has ambiguous or missing source region"
+                            );
+                            let (_, (first, positions)) = matches[0];
+                            let (vertices, lo, hi) = super::nif_sequence::render_positions(
+                                &draw.v_data,
+                                sources,
+                                *first,
+                                positions,
+                                *bind,
+                            )?;
+                            draw.v_data = Arc::new(vertices);
+                            draw.aabb_min = lo;
+                            draw.aabb_max = hi;
+                        }
                     }
                 }
             }
@@ -7758,6 +7911,7 @@ impl World {
     }
     /// Construct native model-instance ownership without fabricating a light
     /// sample point. Image updates follow once the owner's world bound exists.
+    #[cfg_attr(target_os = "horizon", allow(unreachable_code))]
     pub fn bind_spherical_properties(
         &mut self,
         entities: std::ops::Range<usize>,
@@ -7765,6 +7919,11 @@ impl World {
         files: &[VirtualFile],
         textures: &mut HashMap<String, Option<DecodedImage>>,
     ) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        {
+            let _ = (entities, sources, files, textures);
+            return Ok(());
+        }
         use super::spherical_lighting::{inherited_property, BoundOwner};
         ensure!(
             entities.start <= entities.end && entities.end <= self.entities.len(),
@@ -8262,17 +8421,18 @@ impl World {
     }
     pub(super) fn apply_model_constant_colors(&self, draws: &mut [GpuDrawCommand]) -> Result<()> {
         for (&(owner, node), state) in &self.render_objects {
-            // Streamed-out scenes retain object color state, but their draw
-            // payloads can be cold. Reapply on activation after restoration.
-            if self.removed_entities.contains(&owner) || !self.entity_scene_active(owner) {
-                continue;
-            }
+            // Fast check first before scene_resources string lookup!
             if !state
                 .constant_colors
                 .iter()
                 .chain(&state.regular_colors)
                 .any(Option::is_some)
             {
+                continue;
+            }
+            // Streamed-out scenes retain object color state, but their draw
+            // payloads can be cold. Reapply on activation after restoration.
+            if self.removed_entities.contains(&owner) || !self.entity_scene_active(owner) {
                 continue;
             }
             if let Some(indices) = self.entities[owner].mesh_draws.get(&node) {
@@ -9318,15 +9478,40 @@ fn lookup<'a>(files: &'a [VirtualFile], path: &str) -> Option<&'a VirtualFile> {
         .find(|f| fast_key_eq(&f.path, &k) || fast_key_eq(&f.path, &kw))
 }
 fn pack(root: &Path, name: &str, files: &mut Vec<VirtualFile>, report: &mut Report) -> Result<()> {
-    let p = root.join("packfiles").join(name);
-    let p = if p.exists() {
-        p
+    #[cfg(target_os = "horizon")]
+    let cache_p = {
+        let dir = root.join("3ds_cache").join("packfiles");
+        let direct = dir.join(name);
+        if direct.exists() {
+            Some(direct)
+        } else if dir.is_dir() {
+            std::fs::read_dir(&dir)
+                .ok()
+                .and_then(|rd| {
+                    rd.filter_map(Result::ok)
+                        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+                        .map(|e| e.path())
+                })
+        } else {
+            None
+        }
+    };
+    #[cfg(not(target_os = "horizon"))]
+    let cache_p: Option<PathBuf> = None;
+
+    let p = if let Some(cached) = cache_p {
+        cached
     } else {
-        std::fs::read_dir(root.join("packfiles"))?
-            .filter_map(Result::ok)
-            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-            .context(format!("Missing pack {name}"))?
-            .path()
+        let p = root.join("packfiles").join(name);
+        if p.exists() {
+            p
+        } else {
+            std::fs::read_dir(root.join("packfiles"))?
+                .filter_map(Result::ok)
+                .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+                .context(format!("Missing pack {name}"))?
+                .path()
+        }
     };
     if report.packs.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return Ok(());
@@ -9335,7 +9520,17 @@ fn pack(root: &Path, name: &str, files: &mut Vec<VirtualFile>, report: &mut Repo
     let mut archive = std::fs::File::open(&p)?;
     let mut existing: HashSet<_> = files.iter().map(|f| key(&f.path)).collect();
     for member in members {
-        if existing.insert(key(&member.path)) {
+        let k = key(&member.path);
+        #[cfg(target_os = "horizon")]
+        if k.ends_with(".bnk")
+            || k.ends_with(".gsa")
+            || k.ends_with(".bik")
+            || k.ends_with(".r3mt")
+            || k.ends_with(".rcla")
+        {
+            continue;
+        }
+        if existing.insert(k) {
             let data = member.read_from(&mut archive)?;
             files.push(VirtualFile::new(
                 epic_mickey_lib_rs::packfile::EndianDependentString::new(member.tag),
@@ -9997,6 +10192,7 @@ fn initialize_jigsaw_entities(
                 }
             }
             let mut render_states = HashMap::new();
+            #[cfg_attr(target_os = "horizon", allow(unused_mut))]
             let mut transition_states = HashMap::new();
             for (piece_index, piece) in asset.pieces.iter().enumerate() {
                 for &mesh in piece.mesh_links.iter().chain(&piece.secondary_mesh_links) {
@@ -10007,6 +10203,7 @@ fn initialize_jigsaw_entities(
                             continue;
                         }
                         let original = draws[draw_index].clone();
+                        #[cfg(not(target_os = "horizon"))]
                         match super::jigsaw_effects::prepare(
                             &original,
                             asset.mesh_alpha_flags[&mesh],
@@ -10031,30 +10228,52 @@ fn initialize_jigsaw_entities(
                             .as_ref()
                             .clone();
                         material.shader = Some(shader.into());
-                        let program = if material.textures.iter().any(|t| t.slot == 0) {
-                            sketch_shaders.program(shader)?
-                        } else {
-                            material_preview::prepare(&material, sources, false)
-                                .map_err(anyhow::Error::msg)?
-                        };
-                        draw.material_images = Arc::new(
-                            material_preview::images(&program, &material, files, textures)
-                                .map_err(anyhow::Error::msg)?,
-                        );
-                        draw.preview = Some(Ok(program));
+                        #[cfg(not(target_os = "horizon"))]
+                        {
+                            let program = if material.textures.iter().any(|t| t.slot == 0) {
+                                sketch_shaders.program(shader)?
+                            } else {
+                                material_preview::prepare(&material, sources, false)
+                                    .map_err(anyhow::Error::msg)?
+                            };
+                            draw.material_images = Arc::new(
+                                material_preview::images(&program, &material, files, textures)
+                                    .map_err(anyhow::Error::msg)?,
+                            );
+                            draw.preview = Some(Ok(program));
+                        }
+                        #[cfg(target_os = "horizon")]
+                        {
+                            let _ = (sketch_shaders, sources, effect_templates, files, &*textures);
+                            draw.material_images = Arc::new(Vec::new());
+                            draw.preview = Some(Err(String::new()));
+                        }
                         draw.material = Some(Arc::new(material));
                         if !entity.jigsaw_states[node_index].painted[piece_index] {
-                            draws[draw_index] = sketch.clone();
+                            #[cfg(not(target_os = "horizon"))]
+                            {
+                                draws[draw_index] = sketch.clone();
+                            }
+                            #[cfg(target_os = "horizon")]
+                            {
+                                let dst = &mut draws[draw_index];
+                                dst.material = sketch.material.clone();
+                                dst.material_images = sketch.material_images.clone();
+                                dst.preview = sketch.preview.clone();
+                            }
                             sketch_draws.insert(draw_index);
                         }
                         render_states.insert(draw_index, [original, sketch]);
                     }
                 }
             }
-            report.warnings.push(format!("{}: sketch previews use recovered front-surface TEV/colors; back-surface scheduling, object opacity and native transition stage composition remain unverified",entity.name));
-            report.geometry.push(serde_json::json!({"kind":"jigsaw_runtime_binding","entity":entity.name,
-                "node":asset.node,"collision_owners":binding.owners.iter().flatten().count(),
-                "render_meshes":mesh_draws.len(),"runtime_collision_active":true,"runtime_render_state_active":true,"sketch_front_kernel_active":true}));
+            #[cfg(not(target_os = "horizon"))]
+            {
+                report.warnings.push(format!("{}: sketch previews use recovered front-surface TEV/colors; back-surface scheduling, object opacity and native transition stage composition remain unverified",entity.name));
+                report.geometry.push(serde_json::json!({"kind":"jigsaw_runtime_binding","entity":entity.name,
+                    "node":asset.node,"collision_owners":binding.owners.iter().flatten().count(),
+                    "render_meshes":mesh_draws.len(),"runtime_collision_active":true,"runtime_render_state_active":true,"sketch_front_kernel_active":true}));
+            }
             jigsaw_instances.push(JigsawInstance {
                 allow_nonoverlapping_painting,
                 transition_states,
@@ -10570,11 +10789,14 @@ pub(super) fn load_with_bootstrap_mode(
     trace_load_memory("Box3D static world admitted");
 
     let sketch_shaders = super::sketch_render::Shaders::load(&files, &runtime_settings)?;
+    #[cfg(not(target_os = "horizon"))]
     let mut effect_templates = if jigsaws.is_empty() {
         HashMap::new()
     } else {
         super::jigsaw_effects::templates(&files)?
     };
+    #[cfg(target_os = "horizon")]
+    let mut effect_templates: HashMap<String, Arc<super::jigsaw_effects::Template>> = HashMap::new();
     let mut sketch_draws = HashSet::new();
     let mut hidden_jigsaw_draws = HashSet::new();
     let mut jigsaw_instances = Vec::new();
@@ -10639,6 +10861,38 @@ pub(super) fn load_with_bootstrap_mode(
         },
     )?;
     trace_load_memory("player animation resources loaded");
+    #[cfg(target_os = "horizon")]
+    {
+        let before_bytes: usize = files.iter().map(|f| f.data.len()).sum();
+        files.retain(|f| {
+            let p = key(&f.path);
+            if p.ends_with(".bnk")
+                || p.ends_with(".gsa")
+                || p.ends_with(".bik")
+                || p.ends_with(".r3mt")
+                || p.ends_with(".rcla")
+            {
+                return false;
+            }
+            if textures.contains_key(&p) {
+                return false;
+            }
+            if (p.ends_with(".nif_wii") || p.ends_with(".nif"))
+                && !p.contains("phantom")
+                && (p.starts_with("environments/") || p.contains("/environments/"))
+            {
+                return false;
+            }
+            true
+        });
+        files.shrink_to_fit();
+        let after_bytes: usize = files.iter().map(|f| f.data.len()).sum();
+        trace_load_memory(&format!(
+            "3DS freed {} MiB of archive payloads early ({} MiB kept)",
+            before_bytes.saturating_sub(after_bytes) / (1024 * 1024),
+            after_bytes / (1024 * 1024)
+        ));
+    }
     let mut brush_stimuli = BTreeMap::new();
     let mut brush_decals = BTreeMap::new();
     for (name, template) in &report.brush_templates {
@@ -10890,6 +11144,31 @@ pub(super) fn load_with_bootstrap_mode(
         ));
     }
     report.geometry.push(serde_json::json!({"kind":"entity_registry","global_alias_registrations":aliases.len(),"local_prefab_aliases":relative_aliases}));
+    #[cfg(target_os = "horizon")]
+    {
+        let before_bytes: usize = files.iter().map(|f| f.data.len()).sum();
+        files.retain(|f| {
+            let p = key(&f.path);
+            if p.ends_with(".r3mt") || p.ends_with(".rcla") || p.contains("transition") {
+                return true;
+            }
+            !(p.ends_with(".kf")
+                || p.ends_with(".kfm")
+                || p.ends_with("_tex.nif_wii")
+                || p.ends_with("_tex.nif")
+                || p.ends_with(".dds")
+                || p.ends_with(".tga")
+                || p.ends_with(".bmp")
+                || textures.contains_key(&p))
+        });
+        files.shrink_to_fit();
+        let after_bytes: usize = files.iter().map(|f| f.data.len()).sum();
+        trace_load_memory(&format!(
+            "3DS actor bindings ready; freed {} MiB more ({} MiB kept)",
+            before_bytes.saturating_sub(after_bytes) / (1024 * 1024),
+            after_bytes / (1024 * 1024)
+        ));
+    }
     let global_audio: Arc<[u8]> = std::fs::read(root.join("Audio/Wii/Global.bnk"))
         .context("Read global audio bank")?
         .into();
@@ -10914,22 +11193,27 @@ pub(super) fn load_with_bootstrap_mode(
         } else {
             format!("Audio/Wii/{path}")
         };
-        let loose = root.join(&path);
-        let bytes = if loose.is_file() {
-            Some(
-                std::fs::read(&loose)
-                    .with_context(|| format!("Read authored audio bank {path}"))?,
-            )
-        } else {
-            lookup(&files, &path).map(|file| file.data.clone())
-        };
-        let Some(bytes) = bytes else {
-            report.warnings.push(format!("Authored audio bank {path} is absent from the extracted game data; its events will be silent."));
-            continue;
-        };
-        audio_playback
-            .register_bank(bytes.into())
-            .with_context(|| format!("Register authored audio bank {path}"))?;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            let loose = root.join(&path);
+            let bytes = if loose.is_file() {
+                Some(
+                    std::fs::read(&loose)
+                        .with_context(|| format!("Read authored audio bank {path}"))?,
+                )
+            } else {
+                lookup(&files, &path).map(|file| file.data.clone())
+            };
+            let Some(bytes) = bytes else {
+                report.warnings.push(format!("Authored audio bank {path} is absent from the extracted game data; its events will be silent."));
+                continue;
+            };
+            audio_playback
+                .register_bank(bytes.into())
+                .with_context(|| format!("Register authored audio bank {path}"))?;
+        }
+        #[cfg(target_os = "horizon")]
+        let _ = path;
     }
     let guardian_costs = super::guardians::Costs::load(&runtime_settings)?;
     let guardian_parameters =
@@ -10968,6 +11252,11 @@ pub(super) fn load_with_bootstrap_mode(
     )?;
     // The host viewport exists before level scripts run. Publish its aspect
     // for initial callbacks as well as for the per-frame renderer updates.
+    #[cfg(target_os = "horizon")]
+    {
+        camera_lens.set_renderer_aspect(400.0 / 240.0)?;
+    }
+    #[cfg(not(target_os = "horizon"))]
     if let Some(viewport) = ctx.input(|input| input.viewport().inner_rect) {
         if viewport.width() > 0. && viewport.height() > 0. {
             camera_lens.set_renderer_aspect(viewport.width() / viewport.height())?;
@@ -11197,6 +11486,9 @@ pub(super) fn load_with_bootstrap_mode(
         countdown: super::countdown::State::default(),
         input_presentation: Default::default(),
         logic_timers: Default::default(),
+        #[cfg(target_os = "horizon")]
+        material_animation: super::material_animation::Runtime::load(&[]),
+        #[cfg(not(target_os = "horizon"))]
         material_animation: super::material_animation::Runtime::load(&files),
         model_animation: BTreeMap::new(),
         render_objects: BTreeMap::new(),
@@ -11310,6 +11602,31 @@ pub(super) fn load_with_bootstrap_mode(
         }
     }
     trace_load_memory("component constructors and Lua scripts initialized");
+    #[cfg(target_os = "horizon")]
+    {
+        let before_bytes: usize = files.iter().map(|f| f.data.len()).sum();
+        files.retain(|f| {
+            let p = key(&f.path);
+            p.starts_with("palettes/") || p.contains("toon")
+        });
+        files.shrink_to_fit();
+        textures.retain(|_, image| {
+            image
+                .as_ref()
+                .is_some_and(|img| Arc::strong_count(&img.rgba) > 1)
+        });
+        textures.shrink_to_fit();
+        world.report.geometry.clear();
+        world.report.geometry.shrink_to_fit();
+        world.report.warnings.clear();
+        world.report.warnings.shrink_to_fit();
+        let after_bytes: usize = files.iter().map(|f| f.data.len()).sum();
+        trace_load_memory(&format!(
+            "3DS pre-Lua RAM trim freed {} MiB ({} MiB kept)",
+            before_bytes.saturating_sub(after_bytes) / (1024 * 1024),
+            after_bytes / (1024 * 1024)
+        ));
+    }
     // Map-load callbacks must see the same gameplay APIs as subsequent ticks.
     // Inspection and strict compatibility fixtures retain their original path.
     world.initialize_level_streams()?;

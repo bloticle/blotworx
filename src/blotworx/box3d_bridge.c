@@ -16,7 +16,7 @@
 
 typedef struct { b3CollisionPlane* planes; b3Vec3* points; int* mesh_indices; int* source_triangles; b3SimplexCache* simplexes; float* saved_offsets; int count; int capacity; } BwPlanes;
 typedef struct { b3Vec3 linear; b3Vec3 angular; } BwDetachedMotion;
-typedef struct { b3MeshData* data; float radius; b3HullData* hull; int* source_triangles; b3ShapeId shape; bool solid; b3Transform transform; int* group_indices; int group_count; bool owns_group; bool retired; bool has_limits; float limits[2]; BwDetachedMotion* detached; b3Capsule capsule; bool is_capsule; } BwStaticMesh;
+typedef struct { b3MeshData* data; float radius; b3HullData* hull; int* source_triangles; b3ShapeId shape; bool solid; b3Transform transform; int* group_indices; int group_count; bool owns_group; bool retired; bool is_dynamic; bool has_limits; float limits[2]; BwDetachedMotion* detached; b3Capsule capsule; bool is_capsule; } BwStaticMesh;
 typedef int (*BwCharacterContact)(int,int,const float*,const float*,float,float*,void*);
 typedef int (*BwVelocityLimit)(float,const float*,float*,float*,void*);
 typedef int (*BwCharacterMass)(int,int,const float*,float,float*,void*);
@@ -223,6 +223,7 @@ int bw_collision_body_parameters(void* handle,int index,int mode,const float* va
  int count=mesh->group_count?mesh->group_count:1;
  for(int i=0;i<count;i++) {
   BwStaticMesh* part=&c->meshes[mesh->group_count?mesh->group_indices[i]:index];
+  part->is_dynamic=(mode!=5);
   part->has_limits=true;part->limits[0]=values[11];part->limits[1]=values[12];
   b3Shape_SetFriction(part->shape,values[9]);b3Shape_SetRestitution(part->shape,values[10]);
  }
@@ -358,9 +359,13 @@ int bw_collision_step(void* handle,float dt,const float* gravity,BwPairFilter fi
  // cannot reliably resolve the heavy character / movable body / floor stack.
  // Substep only integration and constraints: controller commands, scripts,
  // animation and pose publication still run exactly once per gameplay tick.
- // Keep the solver interval <= 1/120 s, including explicit 60 Hz callers.
+ // Keep the solver interval <= 1/120 s on desktop/Android; use 1 substep on 3DS ARM11 for 30 FPS.
+#ifdef __3DS__
+ int substeps=1;
+#else
  int substeps=(int)ceilf(dt*120.0f);
  if(substeps<1)substeps=1;
+#endif
  b3World_SetIntegrationVelocityCallback(c->world,c->velocity_limit?source_velocity_limits:NULL,c);
  b3World_Step(c->world,dt,substeps);
  b3World_SetIntegrationVelocityCallback(c->world,NULL,NULL);
@@ -371,7 +376,7 @@ int bw_collision_step(void* handle,float dt,const float* gravity,BwPairFilter fi
   BwStaticMesh* mesh=&c->meshes[i];
   // Retired source slots remain as stable tombstones after script deletion.
   // Their Box3D shape/body has been destroyed; never resolve that null ID.
-  if(mesh->retired)continue;
+  if(mesh->retired || !mesh->is_dynamic)continue;
   if(!b3Shape_IsValid(mesh->shape))return 0;
   b3BodyId id=b3Shape_GetBody(mesh->shape);
   if(b3Body_GetType(id)==b3_staticBody)continue;
@@ -465,6 +470,7 @@ int bw_collision_native_mass(void* handle,int index,float inverse_mass,const flo
  b3BodyId id=b3Shape_GetBody(c->meshes[index].shape);
  b3World* world=b3GetUnlockedWorld(id.world0);if(!world)return 0;
  b3Body_SetType(id,b3_dynamicBody);b3Body_SetMassData(id,mass);
+ { BwStaticMesh* dm=&c->meshes[index]; int dc=dm->group_count?dm->group_count:1; for(int i=0;i<dc;i++) c->meshes[dm->group_count?dm->group_indices[i]:index].is_dynamic=true; }
  b3Body* body=b3GetBodyFullId(world,id);b3BodySim* sim=b3GetBodySim(world,body);
  sim->invMass=inverse_mass;
  sim->invInertiaLocal=(b3Matrix3){{inverse_inertia[0],0,0},{0,inverse_inertia[1],0},{0,0,inverse_inertia[2]}};
@@ -664,7 +670,14 @@ int bw_collision_set_solid(void* handle,int index,int solid) {
 void* bw_collision_create(void) {
  BwCollision* c=calloc(1,sizeof(BwCollision));if(!c)return NULL;
  c->query_ignore=-1;
- b3WorldDef wd=b3DefaultWorldDef();wd.workerCount=0;wd.gravity=b3Vec3_zero;c->world=b3CreateWorld(&wd);
+ b3WorldDef wd=b3DefaultWorldDef();wd.workerCount=0;wd.gravity=b3Vec3_zero;
+#ifdef __3DS__
+ wd.enableContinuous=false;
+ wd.enableRestitutionPropagation=false;
+ wd.restitutionIterations=1;
+ wd.enableSleep=true;
+#endif
+ c->world=b3CreateWorld(&wd);
  if(B3_IS_NULL(c->world)){free(c);return NULL;}
  return c;
 }
@@ -858,9 +871,80 @@ static int ray_mesh_node(const b3MeshNode* node,const BwMeshRay* query){
  }
  return 1;
 }
+#ifdef __3DS__
+typedef struct {
+ BwCollision* c;
+ b3RayCastInput input;
+ BwRaySink sink;
+ void* context;
+ int failed;
+} BwRayBroadphaseCtx;
+
+static bool ray_all_broadphase_cb(b3ShapeId shape,void* context) {
+ BwRayBroadphaseCtx* ctx=context;
+ BwCollision* c=ctx->c;
+ uintptr_t raw=(uintptr_t)b3Shape_GetUserData(shape);
+ if(!raw || raw>(uintptr_t)c->mesh_count)return true;
+ int i=(int)(raw-1);
+ if(query_ignores_index(c,i))return true;
+ BwStaticMesh* mesh=&c->meshes[i];
+ b3RayCastInput local=ctx->input;
+ local.origin=b3InvTransformPoint(mesh->transform,ctx->input.origin);
+ local.translation=b3InvRotateVector(mesh->transform.q,ctx->input.translation);
+ if(mesh->hull || mesh->is_capsule){
+  b3CastOutput hit=mesh->is_capsule?b3RayCastCapsule(&mesh->capsule,&local):b3RayCastHull(mesh->hull,&local);
+  if(hit.hit){hit.point=b3TransformPoint(mesh->transform,hit.point);hit.normal=b3RotateVector(mesh->transform.q,hit.normal);}
+  if(hit.hit && !emit_ray_hit(i,-1,-1,-1,&hit,ctx->sink,ctx->context)){ctx->failed=1;return false;}
+ }else{
+  BwMeshRay query={mesh->data,&local,i,mesh->source_triangles,ctx->sink,ctx->context,mesh->transform};
+  if(!ray_mesh_node(b3GetMeshNodes(mesh->data),&query)){ctx->failed=1;return false;}
+ }
+ return true;
+}
+
+typedef struct {
+ BwCollision* c;
+ b3ShapeCastInput cast;
+ float radius;
+ float* output;
+ int* source_triangle;
+ int owner;
+} BwSweepBroadphaseCtx;
+
+static bool sweep_sphere_broadphase_cb(b3ShapeId shape,void* context) {
+ BwSweepBroadphaseCtx* ctx=context;
+ BwCollision* c=ctx->c;
+ uintptr_t raw=(uintptr_t)b3Shape_GetUserData(shape);
+ if(!raw || raw>(uintptr_t)c->mesh_count)return true;
+ int i=(int)(raw-1);
+ if(query_ignores_index(c,i))return true;
+ ctx->cast.proxy.radius=ctx->radius+c->meshes[i].radius;
+ b3CastOutput hit=cast_static(&c->meshes[i],&ctx->cast);
+ if(hit.hit && (ctx->owner<0 || hit.fraction<ctx->cast.maxFraction)){
+  ctx->owner=i;ctx->cast.maxFraction=hit.fraction;
+  *ctx->source_triangle=c->meshes[i].hull || c->meshes[i].is_capsule || hit.triangleIndex<0?-1:c->meshes[i].source_triangles[hit.triangleIndex];
+  ctx->output[0]=hit.fraction;
+  ctx->output[1]=hit.point.x;ctx->output[2]=hit.point.y;ctx->output[3]=hit.point.z;
+  ctx->output[4]=hit.normal.x;ctx->output[5]=hit.normal.y;ctx->output[6]=hit.normal.z;
+ }
+ return true;
+}
+#endif
+
 int bw_collision_ray_all(void* handle,const float* origin,const float* translation,BwRaySink sink,void* context){
  BwCollision* c=handle;b3RayCastInput input={{origin[0],origin[1],origin[2]},
   {translation[0],translation[1],translation[2]},1.f};
+#ifdef __3DS__
+ b3Vec3 end=b3Add(input.origin,input.translation);
+ b3Vec3 pad={0.25f,0.25f,0.25f};
+ b3AABB qbox={b3Sub(b3Min(input.origin,end),pad),b3Add(b3Max(input.origin,end),pad)};
+ if(b3IsValidAABB(qbox)){
+  b3QueryFilter filter=b3DefaultQueryFilter();filter.maskBits=UINT64_MAX;
+  BwRayBroadphaseCtx ctx={c,input,sink,context,0};
+  b3World_OverlapAABB(c->world,qbox,filter,ray_all_broadphase_cb,&ctx);
+  return !ctx.failed;
+ }
+#endif
  for(int i=0;i<c->mesh_count;i++){
   if(query_ignores_index(c,i))continue;
   BwStaticMesh* mesh=&c->meshes[i];
@@ -881,6 +965,18 @@ int bw_collision_sweep_sphere(void* handle,const float* origin,const float* tran
  BwCollision* c=handle;b3Vec3 center={origin[0],origin[1],origin[2]};
  b3ShapeCastInput cast={0};cast.proxy=(b3ShapeProxy){&center,1,radius};
  cast.translation=(b3Vec3){translation[0],translation[1],translation[2]};cast.maxFraction=1;
+#ifdef __3DS__
+ b3Vec3 end=b3Add(center,cast.translation);
+ float padf=radius+0.5f;
+ b3Vec3 pad={padf,padf,padf};
+ b3AABB qbox={b3Sub(b3Min(center,end),pad),b3Add(b3Max(center,end),pad)};
+ if(b3IsValidAABB(qbox)){
+  b3QueryFilter filter=b3DefaultQueryFilter();filter.maskBits=UINT64_MAX;
+  BwSweepBroadphaseCtx ctx={c,cast,radius,output,source_triangle,-1};
+  b3World_OverlapAABB(c->world,qbox,filter,sweep_sphere_broadphase_cb,&ctx);
+  return ctx.owner;
+ }
+#endif
  int owner=-1;
  for(int i=0;i<c->mesh_count;i++){
   if(query_ignores_index(c,i))continue;
@@ -921,9 +1017,57 @@ static bool sphere_all_triangle(b3Vec3 a,b3Vec3 b,b3Vec3 d,int index,void* conte
 }
 // Real Box3D all-hit sweep, without closest-fraction clipping. Native Havok
 // filters, cast tolerances, keys and broadphase delivery order remain separate.
+#ifdef __3DS__
+typedef struct {
+ BwCollision* c;
+ b3Vec3 center,delta;
+ float radius;
+ BwRaySink sink;
+ BwSphereFilter filter;
+ void* context;
+ int failed;
+} BwSphereFiltBroadphaseCtx;
+
+static bool sphere_filt_broadphase_cb(b3ShapeId shape,void* context) {
+ BwSphereFiltBroadphaseCtx* ctx=context;
+ BwCollision* c=ctx->c;
+ uintptr_t raw=(uintptr_t)b3Shape_GetUserData(shape);
+ if(!raw || raw>(uintptr_t)c->mesh_count)return true;
+ int i=(int)(raw-1);
+ if(query_ignores_index(c,i))return true;
+ BwStaticMesh* mesh=&c->meshes[i];float combined=ctx->radius+mesh->radius;if(!isfinite(combined)){ctx->failed=1;return false;}
+ if(mesh->hull || mesh->is_capsule){
+  if(ctx->filter){int admitted=ctx->filter(i,-1,ctx->context);if(admitted<0){ctx->failed=1;return false;}if(!admitted)return true;}
+  b3ShapeCastInput input={0};input.proxy=(b3ShapeProxy){&ctx->center,1,combined};input.translation=ctx->delta;input.maxFraction=1;
+  b3CastOutput hit=cast_static(mesh,&input);
+  if(hit.hit && !emit_ray_hit(i,-1,-1,-1,&hit,ctx->sink,ctx->context)){ctx->failed=1;return false;}
+ }else{
+  BwSphereAll q={mesh,i,b3InvTransformPoint(mesh->transform,ctx->center),b3InvRotateVector(mesh->transform.q,ctx->delta),combined,ctx->sink,ctx->context,0,ctx->filter};
+  b3Vec3 end=b3Add(q.center,q.delta),extent={combined,combined,combined};
+  b3AABB bounds={b3Sub(b3Min(q.center,end),extent),b3Add(b3Max(q.center,end),extent)};
+  if(!b3IsValidAABB(bounds)){ctx->failed=1;return false;}
+  b3Mesh view={mesh->data,{1,1,1}};b3QueryMesh(&view,bounds,sphere_all_triangle,&q);
+  if(q.failed){ctx->failed=1;return false;}
+ }
+ return true;
+}
+#endif
+
 int bw_collision_sphere_filtered(void* handle,const float* origin,const float* translation,float radius,BwRaySink sink,BwSphereFilter filter,void* context){
  BwCollision* c=handle;if(!c || !origin || !translation || !sink || !isfinite(radius) || radius<0)return 0;
  b3Vec3 center={origin[0],origin[1],origin[2]},delta={translation[0],translation[1],translation[2]};
+#ifdef __3DS__
+ b3Vec3 end=b3Add(center,delta);
+ float padf=radius+0.5f;
+ b3Vec3 pad={padf,padf,padf};
+ b3AABB qbox={b3Sub(b3Min(center,end),pad),b3Add(b3Max(center,end),pad)};
+ if(b3IsValidAABB(qbox)){
+  b3QueryFilter qf=b3DefaultQueryFilter();qf.maskBits=UINT64_MAX;
+  BwSphereFiltBroadphaseCtx ctx={c,center,delta,radius,sink,filter,context,0};
+  b3World_OverlapAABB(c->world,qbox,qf,sphere_filt_broadphase_cb,&ctx);
+  return !ctx.failed;
+ }
+#endif
  for(int i=0;i<c->mesh_count;i++){
   if(query_ignores_index(c,i))continue;
   BwStaticMesh* mesh=&c->meshes[i];float combined=radius+mesh->radius;if(!isfinite(combined))return 0;
@@ -1134,8 +1278,50 @@ static void convex_contacts(BwCollision* c,int index,b3Vec3 position,float query
  result.plane.normal=b3RotateVector(shape->transform.q,result.plane.normal);
  planes_with_mesh(b3_nullShapeId,&result,1,&c->contacts,index,-1);
 }
+#ifdef __3DS__
+typedef struct {
+ BwCollision* c;
+ b3Vec3 p;
+ float query_distance;
+} BwHullBroadphaseCtx;
+
+static bool hull_broadphase_cb(b3ShapeId shape,void* context) {
+ BwHullBroadphaseCtx* ctx=context;
+ BwCollision* c=ctx->c;
+ uintptr_t raw=(uintptr_t)b3Shape_GetUserData(shape);
+ if(!raw || raw>(uintptr_t)c->mesh_count)return true;
+ int i=(int)(raw-1);
+ if(!c->meshes[i].solid || query_ignores_index(c,i))return true;
+ if(c->meshes[i].hull || c->meshes[i].is_capsule) {
+  convex_contacts(c,i,ctx->p,ctx->query_distance);
+  return true;
+ }
+ float margin=c->margin+c->meshes[i].radius;
+ b3AABB bounds=c->mover->aabb;
+ b3Vec3 extent={margin+ctx->query_distance,margin+ctx->query_distance,margin+ctx->query_distance};
+ bounds.lowerBound=b3Sub(b3Add(bounds.lowerBound,ctx->p),extent);
+ bounds.upperBound=b3Add(b3Add(bounds.upperBound,ctx->p),extent);
+ b3Mesh mesh={c->meshes[i].data,{1,1,1}};
+ BwHullQuery query={c,ctx->p,&c->meshes[i],margin,ctx->query_distance};
+ bounds=b3AABB_Transform(b3InvertTransform(c->meshes[i].transform),bounds);
+ b3QueryMesh(&mesh,bounds,hull_triangle,&query);
+ return true;
+}
+#endif
+
 static void hull_contacts_with_distance(BwCollision* c,b3Vec3 p,float query_distance){
  c->contacts.count=0;
+#ifdef __3DS__
+ /* Use Box3D BVH broadphase on 3DS instead of O(mesh_count) brute-force scan! */
+ float pad=c->margin+query_distance+0.75f;
+ b3Vec3 ext={pad,pad,pad};
+ b3AABB qbox=c->mover->aabb;
+ qbox.lowerBound=b3Sub(b3Add(qbox.lowerBound,p),ext);
+ qbox.upperBound=b3Add(b3Add(qbox.upperBound,p),ext);
+ b3QueryFilter filter=b3DefaultQueryFilter();filter.maskBits=UINT64_MAX;
+ BwHullBroadphaseCtx ctx={c,p,query_distance};
+ b3World_OverlapAABB(c->world,qbox,filter,hull_broadphase_cb,&ctx);
+#else
  for(int i=0;i<c->mesh_count;i++){
   if(!c->meshes[i].solid || query_ignores_index(c,i))continue;
   if(c->meshes[i].hull || c->meshes[i].is_capsule){convex_contacts(c,i,p,query_distance);continue;}
@@ -1148,6 +1334,7 @@ static void hull_contacts_with_distance(BwCollision* c,b3Vec3 p,float query_dist
   bounds=b3AABB_Transform(b3InvertTransform(c->meshes[i].transform),bounds);
   b3QueryMesh(&mesh,bounds,hull_triangle,&query);
  }
+#endif
 }
 static void hull_contacts(BwCollision* c,b3Vec3 p){hull_contacts_with_distance(c,p,0.001f);}
 int bw_collision_capsule_half_extents(void* handle,int shape,float* half){

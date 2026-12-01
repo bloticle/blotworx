@@ -283,7 +283,7 @@ impl Writer {
         let root = self.root.clone();
         let selected = self.selected;
         let snapshot = snapshot.clone();
-        #[cfg(target_os = "emscripten")]
+        #[cfg(any(target_os = "emscripten", target_os = "horizon"))]
         {
             let result = write_slot(&root, selected, &snapshot.bytes)
                 .map_err(|error| format!("{error:#}"));
@@ -292,7 +292,7 @@ impl Writer {
                 completion.ready.notify_all();
             }
         }
-        #[cfg(not(target_os = "emscripten"))]
+        #[cfg(not(any(target_os = "emscripten", target_os = "horizon")))]
         std::thread::Builder::new()
             .name("Blotworx checkpoint".into())
             .spawn(move || {

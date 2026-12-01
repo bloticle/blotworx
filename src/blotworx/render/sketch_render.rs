@@ -56,6 +56,15 @@ pub fn colors(settings: &BTreeMap<String, String>) -> Result<crate::tev::Registe
 }
 impl Shaders {
     pub fn load(files: &[VirtualFile], settings: &BTreeMap<String, String>) -> Result<Self> {
+        #[cfg(target_os = "horizon")]
+        {
+            let _ = (files, settings);
+            return Ok(Self {
+                programs: HashMap::new(),
+            });
+        }
+        #[cfg(not(target_os = "horizon"))]
+        {
         let registers = colors(settings)?;
         let mut programs = HashMap::new();
         for name in ["GEN_sketch", "GEN_sketchOpaque", "GEN_sketch_characters"] {
@@ -105,6 +114,7 @@ impl Shaders {
             programs.insert(name.into(), Arc::new(program));
         }
         Ok(Self { programs })
+        }
     }
     pub fn program(&self, name: &str) -> Result<Arc<material_preview::Program>> {
         self.programs

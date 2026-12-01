@@ -1013,6 +1013,7 @@ impl World {
                 self.report.packs.push(archive.clone());
             }
         }
+        #[cfg(not(target_os = "horizon"))]
         let templates = if self.entities[range.clone()]
             .iter()
             .any(|entity| entity.jigsaw_asset.is_some())
@@ -1021,6 +1022,8 @@ impl World {
         } else {
             HashMap::new()
         };
+        #[cfg(target_os = "horizon")]
+        let templates: HashMap<String, Arc<super::super::jigsaw_effects::Template>> = HashMap::new();
         let mut next_owner = self.collision.next_owner()?;
         initialize_jigsaw_entities(
             &self.entities,

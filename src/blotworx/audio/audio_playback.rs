@@ -116,6 +116,10 @@ impl Playback {
         Ok(())
     }
     pub fn set_media_root(&mut self,root:std::path::PathBuf){self.music.set_root(&root);self.media_root=Some(root);self.plans.clear();self.source_nodes.clear();}
+    #[cfg(target_os = "horizon")]
+    pub fn pump_horizon_audio(&mut self) -> Result<()> {
+        self.output.pump_horizon()
+    }
     pub(super) fn set_game_music(&mut self, paused: bool, volume: i32) -> Result<()> {
         self.music.set_controls(paused, volume, &mut self.output)
     }
@@ -176,6 +180,15 @@ impl Playback {
     /// Wwise IDs refer across loaded banks. Keep original bytes shared and
     /// register only banks explicitly requested by the level/part descriptors.
     pub fn register_bank(&mut self, bytes: Arc<[u8]>) -> Result<()> {
+        #[cfg(target_os = "horizon")]
+        {
+            // Keep 3DS soundbank RAM bounded (<= 8 MB total) so large hub levels like Mean Street fit comfortably!
+            const MAX_3DS_BANK_BYTES: usize = 8 * 1024 * 1024;
+            let current_bytes: usize = self.banks.values().map(|b| b.len()).sum();
+            if current_bytes.saturating_add(bytes.len()) > MAX_3DS_BANK_BYTES {
+                return Ok(());
+            }
+        }
         let bank = Bank::parse(&bytes)?;
         let id = bank.id;
         if let Some(existing) = self.banks.get(&id) {
@@ -217,7 +230,15 @@ impl Playback {
         Ok(())
     }
     /// Lazy event-ID -> `.bnk` path resolver built once from `Audio/Wii/*.txt` descriptors.
+    #[cfg_attr(target_os = "horizon", allow(unreachable_code))]
     fn try_lazy_load_bank_for_event(&mut self, event_id: u32) {
+        #[cfg(target_os = "horizon")]
+        {
+            // Never stall mid-gameplay scanning 200 Audio/Wii/*.txt descriptors on the 3DS SD card!
+            // Level-registered banks (<= 14 MB) + streaming music handle 3DS audio cleanly.
+            let _ = event_id;
+            return;
+        }
         if self.event_banks.contains_key(&event_id) {
             return;
         }

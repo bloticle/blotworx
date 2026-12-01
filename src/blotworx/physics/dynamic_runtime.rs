@@ -697,7 +697,17 @@ impl World {
         for entity in attachments {
             self.sync_keyframed_character_attachment(entity)?;
         }
+        #[cfg(target_os = "horizon")]
+        let dyn_tick = {
+            static DYN_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            DYN_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+        #[cfg(not(target_os = "horizon"))]
         self.prepare_character_gravity(dt)?;
+        #[cfg(target_os = "horizon")]
+        if (dyn_tick % 3) == 0 {
+            self.prepare_character_gravity(dt * 3.0)?;
+        }
         if self.dynamic_runtime_sources.is_empty()
             && self.player_physics.is_none()
             && !self.character_physics.values().any(Result::is_ok)
@@ -712,8 +722,32 @@ impl World {
             self.report.physics_world.gravity,
             &self.dynamic_runtime_filter,
         )?;
+        #[cfg(not(target_os = "horizon"))]
         self.publish_character_physics(dt)?;
+        #[cfg(target_os = "horizon")]
+        if (dyn_tick & 1) == 0 {
+            self.publish_character_physics(dt * 2.0)?;
+        }
+        #[cfg(target_os = "horizon")]
+        let dyn_player_pos = self
+            .entities
+            .get(self.player_entity)
+            .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
+            .unwrap_or([0.0; 3]);
         for (&source, &owner) in &self.dynamic_runtime_sources {
+            #[cfg(target_os = "horizon")]
+            {
+                let ent_idx = self.dynamic_bodies[source].entity;
+                let t = &self.entities[ent_idx].transform;
+                let dx = t[12] - dyn_player_pos[0];
+                let dy = t[13] - dyn_player_pos[1];
+                let dz = t[14] - dyn_player_pos[2];
+                if dx * dx + dy * dy + dz * dz > 12.0 * 12.0
+                    && ((dyn_tick as usize + ent_idx) & 7) != 0
+                {
+                    continue;
+                }
+            }
             if !self.collision.owner_in_world(owner)? {
                 continue;
             }
@@ -729,6 +763,18 @@ impl World {
                 let pose = self
                     .collision
                     .simulation_pose(*body.shapes.first().context("Admitted shape missing")?)?;
+                #[cfg(target_os = "horizon")]
+                {
+                    let lin_sq = pose.linear[0] * pose.linear[0]
+                        + pose.linear[1] * pose.linear[1]
+                        + pose.linear[2] * pose.linear[2];
+                    let ang_sq = pose.angular[0] * pose.angular[0]
+                        + pose.angular[1] * pose.angular[1]
+                        + pose.angular[2] * pose.angular[2];
+                    if lin_sq < 1e-6 && ang_sq < 1e-6 && (dyn_tick & 15) != 0 {
+                        continue;
+                    }
+                }
                 body.accept_simulation_pose(pose, self.dynamic_runtime_time, dt)?;
                 // The entity is the target owner for keyframed motion. Do not
                 // replace its authored rotator target with solver integration drift.

@@ -251,6 +251,7 @@ impl World {
                         self.level_streams.streams.contains_key(&key),
                         "{name} references unknown level part {key}"
                     );
+                    #[cfg(not(target_os = "horizon"))]
                     if let Some(banks) = self.level_streams.stream_banks.get(&key).cloned() {
                         let root = super::assets::files_root(self.source_data_root());
                         for bank in banks {

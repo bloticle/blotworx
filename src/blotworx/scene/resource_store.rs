@@ -57,7 +57,28 @@ impl Store {
         let paths=std::fs::read_dir(self.root.join("packfiles"))?.collect::<std::io::Result<Vec<_>>>()?;
         let before=self.archives.len();
         for name in pending {
-            let path=paths.iter().find(|p|p.file_name().to_string_lossy().eq_ignore_ascii_case(name)).with_context(||format!("Resource archive disappeared: {name}"))?.path();
+            #[cfg(target_os = "horizon")]
+            let cached = {
+                let cache_dir = self.root.join("3ds_cache").join("packfiles");
+                let direct = cache_dir.join(name);
+                if direct.is_file() {
+                    Some(direct)
+                } else {
+                    std::fs::read_dir(&cache_dir)
+                        .ok()
+                        .and_then(|rd| {
+                            rd.filter_map(Result::ok)
+                                .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+                                .map(|e| e.path())
+                        })
+                }
+            };
+            #[cfg(not(target_os = "horizon"))]
+            let cached: Option<PathBuf> = None;
+            let path = match cached {
+                Some(p) => p,
+                None => paths.iter().find(|p|p.file_name().to_string_lossy().eq_ignore_ascii_case(name)).with_context(||format!("Resource archive disappeared: {name}"))?.path(),
+            };
             if self.archives.iter().any(|archive|archive.path==path){continue;}
             let metadata=std::fs::metadata(&path)?;
             let members=crate::pack_io::index(&path)?.into_iter().map(|member|Ok((key(&member.path)?,member))).collect::<Result<Vec<_>>>()?;

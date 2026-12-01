@@ -46,6 +46,7 @@ impl PcEmitters {
         let path_key = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
         let files_by_path = files.iter().map(|file| (path_key(&file.path), file)).collect::<std::collections::HashMap<_, _>>();
         let mut templates = BTreeMap::new();
+        #[cfg(not(target_os = "horizon"))]
         let mut resources = None;
         for (index, entity) in entities.iter().enumerate() {
             let Some(controller) = entity.components.iter().find(|c| c.class_name == "ParticleSystemControllerComponent") else { continue; };
@@ -55,15 +56,19 @@ impl PcEmitters {
             let template = templates.entry(path.clone()).or_insert_with(|| -> Result<Option<Hose>> {
                 let model = files_by_path.get(&path).context("Scene emitter model is absent")?;
                 let Some(particles) = Hose::load_pc_scene_emitter(&model.data)? else { return Ok(None); };
+                #[cfg_attr(target_os = "horizon", allow(unused_mut))]
                 let mut warnings = particles.warnings().to_vec();
-                if resources.is_none() { resources = Some(super::d3d9_material::Catalog::new(files)?); }
-                for bindings in particles.native_material_bindings() {
-                    let shader = bindings.shader.as_deref().context("Particle has no PC shader")?;
-                    let prepared = super::em2::prepare_native_material(&mut self.shaders,
-                        resources.as_mut().unwrap(), shader, bindings);
-                    if let Err(error) = &prepared { warnings.push(error.clone()); }
-                    self.materials.insert(std::sync::Arc::as_ptr(bindings) as usize,
-                        (std::sync::Arc::downgrade(bindings), prepared));
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    if resources.is_none() { resources = Some(super::d3d9_material::Catalog::new(files)?); }
+                    for bindings in particles.native_material_bindings() {
+                        let shader = bindings.shader.as_deref().context("Particle has no PC shader")?;
+                        let prepared = super::em2::prepare_native_material(&mut self.shaders,
+                            resources.as_mut().unwrap(), shader, bindings);
+                        if let Err(error) = &prepared { warnings.push(error.clone()); }
+                        self.materials.insert(std::sync::Arc::as_ptr(bindings) as usize,
+                            (std::sync::Arc::downgrade(bindings), prepared));
+                    }
                 }
                 if !warnings.is_empty() { self.warnings.insert(path.clone(), warnings); }
                 Ok(Some(particles))

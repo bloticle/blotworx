@@ -32,7 +32,10 @@ struct RetailUiCache {
 impl RetailUiCache {
     fn ensure_root(&mut self) {
         if self.em1_root.is_none() {
-            self.em1_root = super::launcher::mounted_em1();
+            #[cfg(not(target_os = "horizon"))]
+            {
+                self.em1_root = super::launcher::mounted_em1();
+            }
             #[cfg(target_os = "emscripten")]
             if self.em1_root.is_none() {
                 let p = PathBuf::from("/game/em1");

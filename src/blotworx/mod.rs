@@ -7,6 +7,9 @@ mod em2;
 #[cfg(target_os = "horizon")]
 #[path = "platform/horizon_3ds.rs"]
 pub(crate) mod horizon_3ds;
+#[cfg(target_os = "horizon")]
+#[path = "platform/horizon_3ds_ui.rs"]
+pub(crate) mod horizon_3ds_ui;
 #[path = "em2/em2_global_state.rs"]
 mod em2_global_state;
 #[path = "em2/em2_quest_path.rs"]
@@ -1603,8 +1606,10 @@ struct Options {
     join: Option<String>,
     host_room: Option<String>,
     mp_username: Option<String>,
+    #[cfg(not(target_os = "horizon"))]
     mp_character: Option<multiplayer::lobby::LobbyCharacter>,
     mp_color_slot: Option<u8>,
+    #[cfg(not(target_os = "horizon"))]
     mp_settings: Option<multiplayer::game_modes::LobbySettings>,
     mp_custom_char_p1: Option<String>,
     mp_custom_char_p2: Option<String>,
@@ -1672,8 +1677,10 @@ fn options() -> Result<Options> {
         join: None,
         host_room: None,
         mp_username: None,
+        #[cfg(not(target_os = "horizon"))]
         mp_character: None,
         mp_color_slot: None,
+        #[cfg(not(target_os = "horizon"))]
         mp_settings: None,
         mp_custom_char_p1: None,
         mp_custom_char_p2: None,
@@ -1699,6 +1706,7 @@ fn options() -> Result<Options> {
         }
         match a.as_str() {
             "--join" => o.join = Some(args.next().context("--join needs an IP:port or blotworx:// link")?),
+            #[cfg(not(target_os = "horizon"))]
             "--game-mode" => {
                 let raw = args.next().context("--game-mode needs campaign, prophunt, or sandbox")?;
                 let mode = match raw.to_ascii_lowercase().as_str() {
@@ -1708,6 +1716,7 @@ fn options() -> Result<Options> {
                 };
                 o.mp_settings.get_or_insert_with(Default::default).game_mode = mode;
             }
+            #[cfg(not(target_os = "horizon"))]
             "--custom-character" => {
                 let cid = args.next().context("--custom-character needs a character id")?;
                 o.mp_settings.get_or_insert_with(Default::default).custom_characters_enabled = true;

@@ -22,6 +22,10 @@ name = "blotworx_ui_probe"
 path = "src/bin/blotworx_ui_probe.rs"
 required-features = ["blotworx-ui"]
 
+[[bin]]
+name = "blotworx_3ds_prep"
+path = "src/bin/blotworx_3ds_prep.rs"
+
 [dependencies]
 bytemuck = "1.25"
 libm = "0.2.16"
@@ -72,6 +76,7 @@ mlua = { version = "0.11", features = ["lua51", "send"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "horizon", target_os = "emscripten")))'.dependencies]
 rfd = "0.15"
+meshopt = "0.7"
 
 [patch.crates-io]
 mlua-sys = { path = "third_party/mlua-sys" }

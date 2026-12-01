@@ -1,5 +1,6 @@
 //! Rendering and asset decoding shared by the runtime.
 pub(crate) mod baked_preview;
+pub mod cache_3ds;
 pub(crate) mod clip_visibility;
 pub(crate) mod clustered_lights;
 pub(crate) mod contact_occlusion;
@@ -9,8 +10,8 @@ pub(crate) mod material_preview;
 pub(crate) mod material_vertex_color;
 pub(crate) mod model_shadow;
 pub(crate) mod native_material;
-pub(crate) mod nif;
-pub(crate) mod scene;
+pub mod nif;
+pub mod scene;
 pub(crate) mod scene_finish;
 pub(crate) mod em2_post;
 #[cfg(any(test, debug_assertions))]
