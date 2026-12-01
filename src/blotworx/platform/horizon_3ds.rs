@@ -905,10 +905,20 @@ impl PicaCache {
                     | "DestructibleComponent"
                     | "AnimationComponentGB"
                     | "TemplateSpawnerComponent"
-                    | "PhysicsRigidBodyDynamicComponent"
-                    | "InputOutputComponent"
-                    | "GameEventsComponent" => {
+                    | "PhysicsRigidBodyDynamicComponent" => {
                         non_mergeable_ent[e_idx] = true;
+                    }
+                    "InputOutputComponent" => {
+                        // Only block merging if this entity actually has Hide/Unhide/Destroy IO
+                        let dynamic_vis = c.properties.iter().any(|p| {
+                            p.name == "Input"
+                                || p.value.as_str().is_some_and(|s| {
+                                    s.contains("Hide") || s.contains("Destroy") || s.contains("Thin")
+                                })
+                        });
+                        if dynamic_vis {
+                            non_mergeable_ent[e_idx] = true;
+                        }
                     }
                     _ => {}
                 }
@@ -1037,9 +1047,18 @@ impl PicaCache {
             }
             let draw = &world.draws[idx];
             let v_count = draw.v_data.len() / 12;
+            let has_non_ident_uv = draw
+                .uv_transform
+                .and_then(|t| t.matrix())
+                .is_some_and(|m| {
+                    (m[0] - 1.0).abs() > 1e-3
+                        || (m[4] - 1.0).abs() > 1e-3
+                        || m[6].abs() > 1e-3
+                        || m[7].abs() > 1e-3
+                });
             if draw.projected_shadow
                 || draw.skybox
-                || draw.uv_transform.is_some()
+                || has_non_ident_uv
                 || v_count == 0
                 || v_count > 30_000
                 || draw.indices.len() < 3

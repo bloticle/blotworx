@@ -315,6 +315,14 @@ impl World {
             // Animated NIFs and collectible pickups (hearts, pins, E-tickets,
             // concept art, film reels) can own embedded NiPSParticleSystem glow
             // effects without a separate ParticleSystemControllerComponent.
+            // On 3DS, only admit genuine ParticleSystemControllerComponent emitters (steam jets,
+            // torches, waterfalls, sparks, drips) — scanning every AnimationComponentGB /
+            // PlayerPickupComponent NIF from packfiles takes 12+ seconds and causes OOM on large hubs!
+            #[cfg(target_os = "horizon")]
+            if controller.is_none() {
+                continue;
+            }
+            #[cfg(not(target_os = "horizon"))]
             if controller.is_none()
                 && !source.components.iter().any(|c| {
                     matches!(
@@ -332,6 +340,12 @@ impl World {
                 if !runtime.prototypes.contains_key(model) {
                     let mut ribbon_only = false;
                     let loaded = (|| -> Result<Option<Hose>> {
+                        #[cfg(target_os = "horizon")]
+                        let file = match runtime.resources.read_archive_only(model) {
+                            Ok(Some(f)) => f,
+                            _ => runtime.resources.read(model)?,
+                        };
+                        #[cfg(not(target_os = "horizon"))]
                         let file = runtime.resources.read(model)?;
                         let nif = epic_mickey_lib_rs::nif_file::NifFile::load_bytes(&file.data)
                             .map_err(anyhow::Error::msg)?;

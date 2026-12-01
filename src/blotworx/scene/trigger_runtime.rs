@@ -16,6 +16,8 @@ pub struct State {
     pending: Vec<(f32, usize, String)>,
     pub entries: u64,
     pub pickups: u64,
+    #[cfg(target_os = "horizon")]
+    trig_cache: (usize, usize, Vec<(usize, bool)>),
 }
 
 #[derive(Default)]
@@ -345,41 +347,33 @@ impl World {
             }
             #[cfg(target_os = "horizon")]
             let candidate_entities: Vec<(usize, bool)> = {
-                use std::cell::RefCell;
-                thread_local! {
-                    static TRIG_CACHE: RefCell<(usize, usize, Vec<(usize, bool)>)> =
-                        RefCell::new((0, 0, Vec::new()));
-                }
                 let ptr = self.entities.as_ptr() as usize;
                 let len = self.entities.len();
-                TRIG_CACHE.with(|cell| {
-                    let mut c = cell.borrow_mut();
-                    if c.0 != ptr || c.1 != len {
-                        c.0 = ptr;
-                        c.1 = len;
-                        c.2.clear();
-                        for (idx, ent) in self.entities.iter().enumerate() {
-                            let mut has_trig = false;
-                            let mut has_dmg = false;
-                            for comp in &ent.components {
-                                match comp.class_name.as_str() {
-                                    "TriggerDamageComponent" => {
-                                        has_trig = true;
-                                        has_dmg = true;
-                                    }
-                                    "TriggerVolumeComponent" | "TriggerPlaneComponent" => {
-                                        has_trig = true;
-                                    }
-                                    _ => {}
+                if state.trig_cache.0 != ptr || state.trig_cache.1 != len {
+                    state.trig_cache.0 = ptr;
+                    state.trig_cache.1 = len;
+                    state.trig_cache.2.clear();
+                    for (idx, ent) in self.entities.iter().enumerate() {
+                        let mut has_trig = false;
+                        let mut has_dmg = false;
+                        for comp in &ent.components {
+                            match comp.class_name.as_str() {
+                                "TriggerDamageComponent" => {
+                                    has_trig = true;
+                                    has_dmg = true;
                                 }
-                            }
-                            if has_trig {
-                                c.2.push((idx, has_dmg));
+                                "TriggerVolumeComponent" | "TriggerPlaneComponent" => {
+                                    has_trig = true;
+                                }
+                                _ => {}
                             }
                         }
+                        if has_trig {
+                            state.trig_cache.2.push((idx, has_dmg));
+                        }
                     }
-                    c.2.clone()
-                })
+                }
+                state.trig_cache.2.clone()
             };
             #[cfg(not(target_os = "horizon"))]
             let candidate_entities = (0..self.entities.len()).map(|e| (e, false));

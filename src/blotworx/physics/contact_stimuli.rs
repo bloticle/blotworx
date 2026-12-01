@@ -12,6 +12,9 @@ pub struct State {
     pub last_emitter:Option<String>,
     pub last_recipient:Option<String>,
     pub last_samples:Vec<(u32,f32,f32)>,
+    #[cfg(target_os = "horizon")]
+    #[serde(skip)]
+    stim_cache:(usize,usize,Vec<usize>),
 }
 #[derive(Debug,PartialEq)]
 pub(super) struct FloatInput<'a> {pub name:&'a str,pub value:f32,pub index:usize}
@@ -125,27 +128,19 @@ impl World {
         // allocate contacts nor retain another copy of their reflected data.
         #[cfg(target_os = "horizon")]
         let candidate_emitters: Vec<usize> = {
-            use std::cell::RefCell;
-            thread_local! {
-                static STIM_CACHE: RefCell<(usize, usize, Vec<usize>)> =
-                    RefCell::new((0, 0, Vec::new()));
-            }
             let ptr = self.entities.as_ptr() as usize;
             let len = self.entities.len();
-            STIM_CACHE.with(|cell| {
-                let mut c = cell.borrow_mut();
-                if c.0 != ptr || c.1 != len {
-                    c.0 = ptr;
-                    c.1 = len;
-                    c.2.clear();
-                    for (idx, ent) in self.entities.iter().enumerate() {
-                        if ent.components.iter().any(|comp| comp.class_name == "PhysicsStimulusComponent") {
-                            c.2.push(idx);
-                        }
+            if self.contact_stimuli.stim_cache.0 != ptr || self.contact_stimuli.stim_cache.1 != len {
+                self.contact_stimuli.stim_cache.0 = ptr;
+                self.contact_stimuli.stim_cache.1 = len;
+                self.contact_stimuli.stim_cache.2.clear();
+                for (idx, ent) in self.entities.iter().enumerate() {
+                    if ent.components.iter().any(|comp| comp.class_name == "PhysicsStimulusComponent") {
+                        self.contact_stimuli.stim_cache.2.push(idx);
                     }
                 }
-                c.2.clone()
-            })
+            }
+            self.contact_stimuli.stim_cache.2.clone()
         };
         #[cfg(not(target_os = "horizon"))]
         let candidate_emitters = 0..self.entities.len();

@@ -195,13 +195,16 @@ impl World {
         }
         #[cfg(target_os = "horizon")]
         {
-            use std::cell::RefCell;
-            thread_local! {
-                static TEMPLATE_DEPS_CACHE: RefCell<std::collections::HashMap<String, Vec<VirtualFile>>> =
-                    RefCell::new(std::collections::HashMap::new());
-            }
+            static TEMPLATE_DEPS_CACHE: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<String, Vec<VirtualFile>>>,
+            > = std::sync::OnceLock::new();
+            let dep_cache = TEMPLATE_DEPS_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             let cache_key = name.to_ascii_lowercase();
-            let cached_files = TEMPLATE_DEPS_CACHE.with(|c| c.borrow().get(&cache_key).cloned());
+            let cached_files = dep_cache
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&cache_key).cloned());
             if let Some(cached) = cached_files {
                 files = cached;
             } else {
@@ -248,13 +251,12 @@ impl World {
                     }
                     files.push(file);
                 }
-                TEMPLATE_DEPS_CACHE.with(|c| {
-                    let mut map = c.borrow_mut();
+                if let Ok(mut map) = dep_cache.lock() {
                     if map.len() >= 32 {
                         map.clear();
                     }
                     map.insert(cache_key, files.clone());
-                });
+                }
             }
         }
         #[cfg(not(target_os = "horizon"))]
