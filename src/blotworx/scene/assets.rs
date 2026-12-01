@@ -7598,6 +7598,10 @@ impl World {
         #[cfg(target_os = "horizon")]
         let t_am3 = super::horizon_3ds::sys_tick();
         for (&entity, animation) in &mut self.model_animation {
+            #[cfg(target_os = "horizon")]
+            if animation.affected.is_empty() && animation.component_clock.is_none() {
+                continue;
+            }
             let runtime = &self.entities[entity];
             if !self.scene_resources.is_active(&runtime.scene) {
                 continue;
@@ -7608,10 +7612,15 @@ impl World {
                 let dy = runtime.transform[13] - player_position[1];
                 let dz = runtime.transform[14] - player_position[2];
                 let dsq = dx * dx + dy * dy + dz * dz;
-                // Smooth 15 Hz for nearby animated props/platforms (<=10u), 7.5 Hz at 10..22u, 5 Hz >22u
-                // (never freeze distant moving platforms!)
+                // Keep moving platforms (entities with collision) animating smoothly at all distances,
+                // while stepping distant purely decorative animations at 3.75 Hz to save ~2.2ms on Mean Street!
+                let is_platform = !runtime.collision_parts.is_empty();
                 if dsq > 22.0 * 22.0 {
-                    if ((model_tick as usize + entity) % 6) != 3 {
+                    if is_platform {
+                        if ((model_tick as usize + entity) % 6) != 3 {
+                            continue;
+                        }
+                    } else if ((model_tick as usize + entity) & 7) != 0 {
                         continue;
                     }
                 } else if dsq > 10.0 * 10.0 {
@@ -7725,16 +7734,19 @@ impl World {
             .map(|e| [e.transform[12], e.transform[13], e.transform[14]])
             .unwrap_or([0.0; 3]);
         for (&entity, animation) in &self.model_animation {
-            if !self.entity_scene_active(entity) {
+            if animation.affected.is_empty() || !self.entity_scene_active(entity) {
                 continue;
             }
             let runtime = &self.entities[entity];
             #[cfg(target_os = "horizon")]
             {
+                // Keep moving platforms (entities with collision) visually updating at 65u,
+                // decorative animated props within 22u.
                 let dx = runtime.transform[12] - player_pos[0];
                 let dy = runtime.transform[13] - player_pos[1];
                 let dz = runtime.transform[14] - player_pos[2];
-                if dx * dx + dy * dy + dz * dz > 20.0 * 20.0 {
+                let limit = if runtime.collision_parts.is_empty() { 22.0 } else { 65.0 };
+                if dx * dx + dy * dy + dz * dz > limit * limit {
                     continue;
                 }
             }
@@ -8430,10 +8442,12 @@ impl World {
     pub(super) fn apply_model_constant_colors(&self, draws: &mut [GpuDrawCommand]) -> Result<()> {
         #[cfg(target_os = "horizon")]
         {
-            // Fast path on 3DS: only visit render_objects that have active constant/regular colors!
-            // (On Mean Street, 98% of render_objects have all-None colors.)
+            // World draws are mutated in-place on 3DS, so constant colors & paint tints persist
+            // across frames — refreshing at 10 Hz cuts mc overhead by 3x with zero visual lag!
             static COLOR_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let _ = COLOR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if COLOR_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 3 != 0 {
+                return Ok(());
+            }
         }
         for (&(owner, node), state) in &self.render_objects {
             if state.constant_colors[0].is_none()

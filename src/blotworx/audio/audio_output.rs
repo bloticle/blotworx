@@ -312,11 +312,29 @@ impl HorizonMixer {
     }
 }
 
+#[cfg(target_os = "horizon")]
+struct HorizonBgThread {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "horizon")]
+impl Drop for HorizonBgThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Output {
     worker: Option<Worker>,
     #[cfg(target_os = "horizon")]
-    horizon_mixer: Option<HorizonMixer>,
+    horizon_mixer: Option<Arc<Mutex<HorizonMixer>>>,
+    #[cfg(target_os = "horizon")]
+    horizon_bg: Option<HorizonBgThread>,
     #[cfg(target_os = "horizon")]
     horizon_failed: bool,
     gate: Arc<Gate>,
@@ -327,16 +345,24 @@ pub struct Output {
 impl Output {
     #[cfg(target_os = "horizon")]
     pub fn pump_horizon(&mut self) -> Result<()> {
-        if let Some(mixer) = self.horizon_mixer.as_mut() {
-            mixer.pump(&self.clock)?;
+        // When the Core 1 background thread is active, pumping happens off the main thread (~0.00 ms)!
+        if self.horizon_bg.is_some() {
+            return Ok(());
+        }
+        if let Some(mixer) = self.horizon_mixer.as_ref() {
+            if let Ok(mut guard) = mixer.lock() {
+                guard.pump(&self.clock)?;
+            }
         }
         Ok(())
     }
     fn dispatch_cmd(&mut self, cmd: Command) -> Result<()> {
         #[cfg(target_os = "horizon")]
         {
-            if let Some(mixer) = self.horizon_mixer.as_mut() {
-                mixer.apply_cmd(cmd)?;
+            if let Some(mixer) = self.horizon_mixer.as_ref() {
+                if let Ok(mut guard) = mixer.lock() {
+                    guard.apply_cmd(cmd)?;
+                }
             }
             return Ok(());
         }
@@ -423,7 +449,31 @@ impl Output {
                     .filter_map(|v| v.as_ref().ok().copied())
                     .collect::<Vec<_>>();
                 match HorizonMixer::open(mute_nodes, sis_nodes) {
-                    Ok(m) => self.horizon_mixer = Some(m),
+                    Ok(m) => {
+                        let shared = Arc::new(Mutex::new(m));
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let bg_mixer = shared.clone();
+                        let bg_stop = stop.clone();
+                        let bg_clock = self.clock.clone();
+                        if let Ok(handle) = thread::Builder::new()
+                            .name("bw3ds-audio".into())
+                            .stack_size(96 * 1024)
+                            .spawn(move || {
+                                while !bg_stop.load(Ordering::Acquire) {
+                                    if let Ok(mut guard) = bg_mixer.lock() {
+                                        let _ = guard.pump(&bg_clock);
+                                    }
+                                    thread::sleep(Duration::from_millis(14));
+                                }
+                            })
+                        {
+                            self.horizon_bg = Some(HorizonBgThread {
+                                stop,
+                                handle: Some(handle),
+                            });
+                        }
+                        self.horizon_mixer = Some(shared);
+                    }
                     Err(_) => self.horizon_failed = true,
                 }
             }

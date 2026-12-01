@@ -1,9 +1,10 @@
-; Blotworx Engine 3DS - PICA200 Hardware Vertex Shader
+; Blotworx Engine 3DS - PICA200 Hardware Vertex Shader (v2: Fresnel Rim + Ink Outlines + Shadow-Lift)
 ; Compact 28-byte vertex: pos(f32x3), uv(f32x2), rgba(u8x4), nrm(i8x4)
 .fvec projection[4], modelView[4]
-.fvec lightDir, materialTint, uvScaleBias, lightParams
+.fvec lightDir, materialTint, uvScaleBias, lightParams, rimColor
 
 .constf myconst(0.0, 1.0, 0.0001, 0.5)
+.constf outlineConst(0.08, 0.45, 2.4, 0.0)
 .constf byteScale(0.0039215686, 0.0039215686, 0.0039215686, 0.0039215686)
 .constf sbyteScale(0.0078740157, 0.0078740157, 0.0078740157, 0.0)
 .alias  zeros myconst.xxxx
@@ -25,23 +26,11 @@
     mov r0.xyz, inpos.xyz
     mov r0.w,   ones
 
-    ; r1 = modelView * inpos
+    ; r1 = modelView * inpos (view-space position)
     dp4 r1.x, modelView[0], r0
     dp4 r1.y, modelView[1], r0
     dp4 r1.z, modelView[2], r0
     dp4 r1.w, modelView[3], r0
-
-    ; outpos = projection * r1
-    dp4 outpos.x, projection[0], r1
-    dp4 outpos.y, projection[1], r1
-    dp4 outpos.z, projection[2], r1
-    dp4 outpos.w, projection[3], r1
-
-    ; outtc0.xy = intex.xy * uvScaleBias.xy + uvScaleBias.zw (c* must be src1 on PICA200)
-    mul r6.xy, uvScaleBias.xy, intex.xy
-    add r6.xy, uvScaleBias.zw, r6.xy
-    mov r6.zw, zeros
-    mov outtc0, r6
 
     ; Unpack signed byte normal (-127..127 -> -1..1) and rotate into view space
     mul r6.xyz, sbyteScale, innrm.xyz
@@ -55,20 +44,50 @@
     rsq r3.x, r3.x
     mul r2.xyz, r2.xyz, r3.xxx
 
-    ; Half-Lambert hemisphere lighting: ambient + diffuse * (0.5 * N.L + 0.5)
-    ; Baked world geometry passes lightParams = (1.0, 0.0) so vertex lighting is preserved.
+    ; Distance-compensated Smash 3DS / Zelda 3D inverted-hull ink outline extrusion (0 when lightParams.w == 0)
+    mul r7.x, outlineConst.x, -r1.z
+    max r7.x, outlineConst.y, r7.x
+    min r7.x, outlineConst.z, r7.x
+    mul r7.x, lightParams.w, r7.x
+    mul r8.xyz, r2.xyz, r7.xxx
+    add r1.xyz, r1.xyz, r8.xyz
+
+    ; outpos = projection * r1
+    dp4 outpos.x, projection[0], r1
+    dp4 outpos.y, projection[1], r1
+    dp4 outpos.z, projection[2], r1
+    dp4 outpos.w, projection[3], r1
+
+    ; outtc0.xy = intex.xy * uvScaleBias.xy + uvScaleBias.zw (c* must be src1 on PICA200)
+    mul r6.xy, uvScaleBias.xy, intex.xy
+    add r6.xy, uvScaleBias.zw, r6.xy
+    mov r6.zw, zeros
+    mov outtc0, r6
+
+    ; Half-Lambert hemisphere lighting + 3DS shadow-lift floor (rimColor.w)
     dp3 r3.x, lightDir, r2
     mul r3.x, half, r3.x
     add r3.x, half, r3.x
     max r3.x, zeros, r3.x
     mul r3.x, lightParams.y, r3.x
     add r3.x, lightParams.x, r3.x
+    add r3.x, rimColor.w, r3.x
     min r3.x, ones, r3.x
 
-    ; Combine u8 vertex color (0..255 -> 0..1), materialTint, and lighting
+    ; View-space quadratic Fresnel rim highlight (lightParams.z * (1 - |N.z|)^2 * rimColor.xyz)
+    max r7.y, r2.z, -r2.z
+    add r7.y, ones, -r7.y
+    max r7.y, zeros, r7.y
+    mul r7.y, r7.y, r7.y
+    mul r7.y, lightParams.z, r7.y
+    mul r8.xyz, rimColor.xyz, r7.yyy
+
+    ; Combine u8 vertex color (0..255 -> 0..1), materialTint, lighting, and rim highlight
     mul r5, byteScale, inclr
     mul r4, materialTint, r5
-    mul outclr.xyz, r4.xyz, r3.xxx
+    mul r4.xyz, r4.xyz, r3.xxx
+    add r4.xyz, r4.xyz, r8.xyz
+    min outclr.xyz, ones, r4.xyz
     mov outclr.w, r4.w
 
     end

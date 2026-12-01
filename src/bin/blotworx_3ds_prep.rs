@@ -320,13 +320,15 @@ mod desktop {
             }
         };
 
-        let simplified_indices: Vec<u32> = if enable_decimation && orig_tris > 140 {
-            let (ratio, max_err) = if orig_tris > 600 {
-                (0.42f32, 0.020f32)
+        let simplified_indices: Vec<u32> = if enable_decimation && orig_tris > 60 {
+            let (ratio, max_err, min_tris) = if orig_tris > 450 {
+                (0.34f32, 0.028f32, 84usize)
+            } else if orig_tris > 150 {
+                (0.48f32, 0.022f32, 64usize)
             } else {
-                (0.60f32, 0.015f32)
+                (0.68f32, 0.015f32, 42usize)
             };
-            let target_indices = (((orig_tris as f32 * ratio).round() as usize).max(96)) * 3;
+            let target_indices = (((orig_tris as f32 * ratio).round() as usize).max(min_tris)) * 3;
             let weights = [0.5f32, 0.5, 0.5, 0.5, 0.5];
             let locks = vec![false; v_count];
             let mut result_err = 0.0f32;

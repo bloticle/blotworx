@@ -61,6 +61,7 @@ static int               g_uLoc_lightDir = -1;
 static int               g_uLoc_materialTint = -1;
 static int               g_uLoc_uvScaleBias = -1;
 static int               g_uLoc_lightParams = -1;
+static int               g_uLoc_rimColor = -1;
 static C3D_RenderTarget* g_targetLeft = NULL;
 static C3D_RenderTarget* g_targetRight = NULL;
 static C3D_RenderTarget* g_targetBottom = NULL;
@@ -71,6 +72,12 @@ static uint8_t           g_texUsed[MAX_PICA_TEXTURES];
 static C3D_Tex           g_uiTexPool[MAX_UI_TEXTURES];
 static uint8_t           g_uiTexUsed[MAX_UI_TEXTURES];
 static C3D_Mtx           g_curView;
+static C3D_FogLut        g_fogLut;
+static float             g_fogLutDensity = -1.0f;
+static uint32_t          g_fogColor = 0;
+static bool              g_fogActive = false;
+static bool              g_tevOutline = false;
+static uint32_t          g_lastOutlineColor = 0;
 static const void*       g_lastVbo = NULL;
 static uint32_t          g_lastTex = 0xFFFFFFFFu;
 static int               g_lastCull = -1;
@@ -79,7 +86,8 @@ static uint8_t           g_lastAlphaRef = 0xFFu;
 static bool              g_lastModelIdentity = false;
 static float             g_lastTint[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
 static float             g_lastUvSb[4] = {-999.0f, -999.0f, -999.0f, -999.0f};
-static float             g_lastLightP[2] = {-1.0f, -1.0f};
+static float             g_lastLightP[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+static float             g_lastRimCol[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
 static bool              g_inited = false;
 
 /* 2D UI Quad Batcher (double-buffered linear VBO so GPU never reads while CPU writes next frame!) */
@@ -153,6 +161,7 @@ void bw3ds_init(void) {
     g_inited = true;
 
     osSetSpeedupEnable(true);
+    APT_SetAppCpuTimeLimit(30);
     gfxInitDefault();
     gfxSet3D(true);
     romfsInit();
@@ -179,6 +188,7 @@ void bw3ds_init(void) {
     g_uLoc_materialTint = shaderInstanceGetUniformLocation(g_program.vertexShader, "materialTint");
     g_uLoc_uvScaleBias  = shaderInstanceGetUniformLocation(g_program.vertexShader, "uvScaleBias");
     g_uLoc_lightParams  = shaderInstanceGetUniformLocation(g_program.vertexShader, "lightParams");
+    g_uLoc_rimColor     = shaderInstanceGetUniformLocation(g_program.vertexShader, "rimColor");
 
     C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
     AttrInfo_Init(attrInfo);
@@ -445,8 +455,31 @@ uint32_t bw3ds_tex_create_preswizzled(
     if (slot < 0) return 0;
 
     GPU_TEXCOLOR fmt = is_rgba4 ? GPU_RGBA4 : GPU_RGB565;
-    if (!C3D_TexInit(&g_texPool[slot], (u16)tw, (u16)th, fmt)) {
-        return 0;
+    uint32_t bytes = tw * th * 2;
+    /* Place hot pre-swizzled textures directly into ultra-fast 3DS VRAM (keeping >= 768 KB headroom!)
+     * and fall back transparently to Linear FCRAM once VRAM is full. */
+    bool in_vram = false;
+    if (vramSpaceFree() > bytes + (768u * 1024u)) {
+        if (C3D_TexInitVRAM(&g_texPool[slot], (u16)tw, (u16)th, fmt)) {
+            void* tmp = linearAlloc(bytes);
+            if (tmp) {
+                memcpy(tmp, tiled_data, bytes);
+                GSPGPU_FlushDataCache(tmp, bytes);
+                GX_RequestDma((u32*)tmp, (u32*)g_texPool[slot].data, bytes);
+                gspWaitForDMA();
+                linearFree(tmp);
+                in_vram = true;
+            } else {
+                C3D_TexDelete(&g_texPool[slot]);
+            }
+        }
+    }
+    if (!in_vram) {
+        if (!C3D_TexInit(&g_texPool[slot], (u16)tw, (u16)th, fmt)) {
+            return 0;
+        }
+        memcpy(g_texPool[slot].data, tiled_data, bytes);
+        GSPGPU_FlushDataCache(g_texPool[slot].data, bytes);
     }
     C3D_TexSetFilter(&g_texPool[slot], GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(
@@ -454,8 +487,6 @@ uint32_t bw3ds_tex_create_preswizzled(
         wrap_u_repeat ? GPU_REPEAT : GPU_CLAMP_TO_EDGE,
         wrap_v_repeat ? GPU_REPEAT : GPU_CLAMP_TO_EDGE
     );
-    memcpy(g_texPool[slot].data, tiled_data, tw * th * 2);
-    GSPGPU_FlushDataCache(g_texPool[slot].data, tw * th * 2);
     g_texUsed[slot] = 1;
     return (uint32_t)(slot + 1);
 }
@@ -580,6 +611,87 @@ void bw3ds_set_projection(float fov_deg, float near_z, float far_z, float iod) {
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_uLoc_proj, &proj);
 }
 
+void bw3ds_set_fog(int enable, uint32_t rgba, float density) {
+    if (!enable || density <= 0.0001f) {
+        if (g_fogActive) {
+            C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
+            g_fogActive = false;
+        }
+        return;
+    }
+    if (density != g_fogLutDensity) {
+        /* Custom 128-entry PICA200 distance fog table: 100% clear foreground (< 22u),
+         * smooth atmospheric Wasteland mist from 22u -> 125u (hides horizon cleanly, zero expf link dep!). */
+        float data[128];
+        float near_z = 0.35f;
+        float far_z  = 350.0f;
+        float fog_start = 22.0f;
+        float fog_span  = (density > 0.008f) ? 80.0f : 108.0f;
+        for (int i = 0; i < 128; ++i) {
+            float t = (float)i / 127.0f; /* normalized depth-buffer value [0..1] */
+            /* PICA200 perspective depth z = (near * far) / (far - t * (far - near)) */
+            float denom = far_z - t * (far_z - near_z);
+            float z = (denom > 1e-4f) ? ((near_z * far_z) / denom) : far_z;
+            float f = 1.0f;
+            if (z > fog_start) {
+                float u = (z - fog_start) / fog_span;
+                if (u > 1.0f) u = 1.0f;
+                /* Smooth cubic atmospheric falloff: 1.0 (clear) -> 0.22 (misty horizon) */
+                float s = u * u * (3.0f - 2.0f * u);
+                f = 1.0f - 0.78f * s;
+            }
+            data[i] = f;
+        }
+        FogLut_FromArray(&g_fogLut, data);
+        g_fogLutDensity = density;
+    }
+    uint32_t r = (rgba >> 24) & 0xFFu;
+    uint32_t g = (rgba >> 16) & 0xFFu;
+    uint32_t b = (rgba >> 8)  & 0xFFu;
+    uint32_t bgr = r | (g << 8) | (b << 16);
+    if (!g_fogActive || bgr != g_fogColor) {
+        C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
+        C3D_FogColor(bgr);
+        C3D_FogLutBind(&g_fogLut);
+        g_fogColor = bgr;
+        g_fogActive = true;
+    }
+}
+
+void bw3ds_set_rim(float r, float g, float b, float shadow_lift) {
+    if (r != g_lastRimCol[0] || g != g_lastRimCol[1] || b != g_lastRimCol[2] || shadow_lift != g_lastRimCol[3]) {
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_rimColor, r, g, b, shadow_lift);
+        g_lastRimCol[0] = r; g_lastRimCol[1] = g; g_lastRimCol[2] = b; g_lastRimCol[3] = shadow_lift;
+    }
+}
+
+static inline void set_tev_normal(void) {
+    if (g_tevOutline) {
+        C3D_TexEnv* env = C3D_GetTexEnv(0);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+        g_tevOutline = false;
+    }
+}
+
+static inline void set_tev_outline(uint32_t rgba) {
+    uint32_t r = (rgba >> 24) & 0xFFu;
+    uint32_t g = (rgba >> 16) & 0xFFu;
+    uint32_t b = (rgba >> 8)  & 0xFFu;
+    uint32_t a = rgba & 0xFFu;
+    uint32_t abgr = r | (g << 8) | (b << 16) | (a << 24);
+    if (!g_tevOutline || abgr != g_lastOutlineColor) {
+        C3D_TexEnv* env = C3D_GetTexEnv(0);
+        C3D_TexEnvInit(env);
+        C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT, 0, 0);
+        C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+        C3D_TexEnvColor(env, abgr);
+        g_tevOutline = true;
+        g_lastOutlineColor = abgr;
+    }
+}
+
 void bw3ds_begin_eye(int eye_idx, uint32_t clear_rgba, float fov_deg, float near_z, float far_z, float iod, const float* view_col_major_16) {
     g_curTarget = (eye_idx == 0) ? g_targetLeft : g_targetRight;
     C3D_RenderTargetClear(g_curTarget, C3D_CLEAR_ALL, clear_rgba, 0);
@@ -589,11 +701,15 @@ void bw3ds_begin_eye(int eye_idx, uint32_t clear_rgba, float fov_deg, float near
     colmajor_to_c3d_mtx(&g_curView, view_col_major_16);
 
     C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_lightDir, 0.35f, 0.82f, 0.45f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_rimColor, 0.85f, 0.90f, 1.0f, 0.05f);
 
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
     C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
     C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+    g_tevOutline = false;
+    g_fogActive = false;
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
 
     /* Reset per-eye state caches */
     g_lastVbo = NULL;
@@ -604,13 +720,14 @@ void bw3ds_begin_eye(int eye_idx, uint32_t clear_rgba, float fov_deg, float near
     g_lastModelIdentity = false;
     g_lastTint[0] = -1.0f;
     g_lastUvSb[0] = -999.0f;
-    g_lastLightP[0] = -1.0f;
+    g_lastLightP[0] = -1.0f; g_lastLightP[1] = -1.0f; g_lastLightP[2] = -1.0f; g_lastLightP[3] = -1.0f;
+    g_lastRimCol[0] = 0.85f; g_lastRimCol[1] = 0.90f; g_lastRimCol[2] = 1.0f; g_lastRimCol[3] = 0.05f;
 
     bw3ds_set_blend_mode(0, 0);
     bw3ds_set_cull_mode(2);
 }
 
-void bw3ds_draw_indexed(
+void bw3ds_draw_indexed_ex(
     const void* vbo_linear,
     const uint16_t* ibo_linear,
     uint32_t index_count,
@@ -620,10 +737,12 @@ void bw3ds_draw_indexed(
     const float* uv_scale_bias_4,
     float light_amb,
     float light_diff,
+    float rim_strength,
     int cull_mode
 ) {
     if (!vbo_linear || !ibo_linear || index_count < 3) return;
 
+    set_tev_normal();
     bw3ds_set_cull_mode(cull_mode);
 
     if (model_col_major_16) {
@@ -664,9 +783,68 @@ void bw3ds_draw_indexed(
         g_lastUvSb[0] = u0; g_lastUvSb[1] = u1; g_lastUvSb[2] = u2; g_lastUvSb[3] = u3;
     }
 
-    if (light_amb != g_lastLightP[0] || light_diff != g_lastLightP[1]) {
-        C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_lightParams, light_amb, light_diff, 0.0f, 0.0f);
-        g_lastLightP[0] = light_amb; g_lastLightP[1] = light_diff;
+    if (light_amb != g_lastLightP[0] || light_diff != g_lastLightP[1] || rim_strength != g_lastLightP[2] || 0.0f != g_lastLightP[3]) {
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_lightParams, light_amb, light_diff, rim_strength, 0.0f);
+        g_lastLightP[0] = light_amb; g_lastLightP[1] = light_diff; g_lastLightP[2] = rim_strength; g_lastLightP[3] = 0.0f;
+    }
+
+    C3D_DrawElements(GPU_TRIANGLES, (int)index_count, C3D_UNSIGNED_SHORT, ibo_linear);
+}
+
+void bw3ds_draw_indexed(
+    const void* vbo_linear,
+    const uint16_t* ibo_linear,
+    uint32_t index_count,
+    uint32_t tex_handle,
+    const float* model_col_major_16,
+    const float* tint_rgba_4,
+    const float* uv_scale_bias_4,
+    float light_amb,
+    float light_diff,
+    int cull_mode
+) {
+    bw3ds_draw_indexed_ex(
+        vbo_linear, ibo_linear, index_count, tex_handle, model_col_major_16,
+        tint_rgba_4, uv_scale_bias_4, light_amb, light_diff, 0.0f, cull_mode
+    );
+}
+
+/* Smash 3DS / Zelda 3D inverted-hull ink silhouette pass (zero texture fetch, distance-compensated!) */
+void bw3ds_draw_outline(
+    const void* vbo_linear,
+    const uint16_t* ibo_linear,
+    uint32_t index_count,
+    const float* model_col_major_16,
+    float extrude_thickness,
+    uint32_t ink_rgba,
+    int front_cull_mode
+) {
+    if (!vbo_linear || !ibo_linear || index_count < 3 || extrude_thickness <= 0.0001f) return;
+
+    set_tev_outline(ink_rgba);
+    bw3ds_set_cull_mode(front_cull_mode);
+
+    if (model_col_major_16) {
+        C3D_Mtx model, mv;
+        colmajor_to_c3d_mtx(&model, model_col_major_16);
+        Mtx_Multiply(&mv, &g_curView, &model);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_uLoc_modelView, &mv);
+        g_lastModelIdentity = false;
+    } else if (!g_lastModelIdentity) {
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_uLoc_modelView, &g_curView);
+        g_lastModelIdentity = true;
+    }
+
+    if (vbo_linear != g_lastVbo) {
+        C3D_BufInfo* bufInfo = C3D_GetBufInfo();
+        BufInfo_Init(bufInfo);
+        BufInfo_Add(bufInfo, vbo_linear, 28, 4, 0x3210);
+        g_lastVbo = vbo_linear;
+    }
+
+    if (1.0f != g_lastLightP[0] || 0.0f != g_lastLightP[1] || 0.0f != g_lastLightP[2] || extrude_thickness != g_lastLightP[3]) {
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_lightParams, 1.0f, 0.0f, 0.0f, extrude_thickness);
+        g_lastLightP[0] = 1.0f; g_lastLightP[1] = 0.0f; g_lastLightP[2] = 0.0f; g_lastLightP[3] = extrude_thickness;
     }
 
     C3D_DrawElements(GPU_TRIANGLES, (int)index_count, C3D_UNSIGNED_SHORT, ibo_linear);
@@ -730,11 +908,15 @@ void bw3ds_ui_begin_screen(int screen_id, int do_clear, uint32_t clear_rgba) {
     C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_materialTint, 1.0f, 1.0f, 1.0f, 1.0f);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_uvScaleBias,  1.0f, 1.0f, 0.0f, 0.0f);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_lightParams,  1.0f, 0.0f, 0.0f, 0.0f);
+    C3D_FVUnifSet(GPU_VERTEX_SHADER, g_uLoc_rimColor,     0.0f, 0.0f, 0.0f, 0.0f);
 
     C3D_TexEnv* env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
     C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
     C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+    g_tevOutline = false;
+    g_fogActive = false;
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);
 
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_CullFace(GPU_CULL_NONE);
@@ -748,7 +930,8 @@ void bw3ds_ui_begin_screen(int screen_id, int do_clear, uint32_t clear_rgba) {
     g_lastModelIdentity = false;
     g_lastTint[0] = 1.0f; g_lastTint[1] = 1.0f; g_lastTint[2] = 1.0f; g_lastTint[3] = 1.0f;
     g_lastUvSb[0] = 1.0f; g_lastUvSb[1] = 1.0f; g_lastUvSb[2] = 0.0f; g_lastUvSb[3] = 0.0f;
-    g_lastLightP[0] = 1.0f; g_lastLightP[1] = 0.0f;
+    g_lastLightP[0] = 1.0f; g_lastLightP[1] = 0.0f; g_lastLightP[2] = 0.0f; g_lastLightP[3] = 0.0f;
+    g_lastRimCol[0] = 0.0f; g_lastRimCol[1] = 0.0f; g_lastRimCol[2] = 0.0f; g_lastRimCol[3] = 0.0f;
 }
 
 /*

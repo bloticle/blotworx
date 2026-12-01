@@ -57,6 +57,8 @@ pub struct State {
     pub shared: Option<String>,
     pub parts: [Vec<Resource>; 2],
     active: BTreeSet<String>,
+    #[serde(skip)]
+    active_fast: Vec<String>,
     available: BTreeSet<String>,
     loading: Option<String>,
 }
@@ -73,22 +75,31 @@ pub(super) fn scene_name(path: &str) -> String {
 }
 ///1808f0 queries the scene-manager basename key; resource paths and queued
 ///filenames retain their separate full identities.
-fn active_name(active: &BTreeSet<String>, path: &str) -> bool {
+#[inline]
+fn active_name(active: &BTreeSet<String>, active_fast: &[String], path: &str) -> bool {
     if active.is_empty() {
         return false;
     }
     let bytes = path.as_bytes();
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let s = &bytes[..end];
-    let s = s.rsplit(|&b| b == b'\\').next().unwrap_or_default();
-    let s = s.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    let stem = s.iter().rposition(|&b| b == b'.').map_or(s, |i| &s[..i]);
-    if stem.len() <= 128 {
+    let mut s = &bytes[..end];
+    if let Some(pos) = s.iter().rposition(|&b| b == b'/' || b == b'\\') {
+        s = &s[pos + 1..];
+    }
+    if let Some(dot) = s.iter().rposition(|&b| b == b'.') {
+        s = &s[..dot];
+    }
+    if !active_fast.is_empty() {
+        return active_fast
+            .iter()
+            .any(|k| k.len() == s.len() && k.as_bytes().eq_ignore_ascii_case(s));
+    }
+    if s.len() <= 128 {
         let mut buf = [0u8; 128];
-        for (dst, &src) in buf[..stem.len()].iter_mut().zip(stem) {
+        for (dst, &src) in buf[..s.len()].iter_mut().zip(s) {
             *dst = src.to_ascii_lowercase();
         }
-        if let Ok(key) = std::str::from_utf8(&buf[..stem.len()]) {
+        if let Ok(key) = std::str::from_utf8(&buf[..s.len()]) {
             return active.contains(key);
         }
     }
@@ -120,18 +131,25 @@ impl State {
     pub fn published(&mut self, path: &str) {
         let name = scene_name(path);
         self.available.insert(name.clone());
-        self.active.insert(super::scene_key::key(path).into_owned());
+        let k = super::scene_key::key(path).into_owned();
+        if self.active.insert(k.clone()) {
+            self.active_fast.push(k);
+        }
     }
     pub fn deactivated(&mut self, path: &str) {
-        self.active.remove(super::scene_key::key(path).as_ref());
+        let k = super::scene_key::key(path);
+        if self.active.remove(k.as_ref()) {
+            self.active_fast.retain(|x| x != k.as_ref());
+        }
     }
+    #[inline]
     pub fn is_active(&self, path: &str) -> bool {
-        active_name(&self.active,path)
+        active_name(&self.active, &self.active_fast, path)
     }
     fn eligible(&self, resource: &Resource, pending: &Requests) -> bool {
         //295248: active entity-manager scene, current loader, queued exact
         // interned name, otherwise resource absence plus nonnegative flags.
-        active_name(&self.active, &resource.name)
+        active_name(&self.active, &self.active_fast, &resource.name)
             || self.loading.as_deref() == Some(resource.name.as_str())
             || pending.names().any(|name| name == resource.name.as_str())
             || (!self.available.contains(&resource.name) && resource.flags & 0x80000000 == 0)
