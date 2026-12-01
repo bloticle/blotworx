@@ -89,7 +89,6 @@ static float             g_lastUvSb[4] = {-999.0f, -999.0f, -999.0f, -999.0f};
 static float             g_lastLightP[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
 static float             g_lastRimCol[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
 static bool              g_inited = false;
-static bool              g_inFrame = false;
 
 /* 2D UI Quad Batcher (double-buffered linear VBO so GPU never reads while CPU writes next frame!) */
 static Bw3dsVert*        g_uiVbo[2] = {NULL, NULL};
@@ -457,31 +456,11 @@ uint32_t bw3ds_tex_create_preswizzled(
 
     GPU_TEXCOLOR fmt = is_rgba4 ? GPU_RGBA4 : GPU_RGB565;
     uint32_t bytes = tw * th * 2;
-    /* Place hot pre-swizzled textures directly into ultra-fast 3DS VRAM (keeping >= 768 KB headroom!)
-     * ONLY when outside C3D_FrameBegin/End (where C3D_TexUpload -> C3D_SyncTextureCopy is synchronous
-     * before linearFree(tmp)); mid-frame lazy uploads go directly to Linear FCRAM with zero stall. */
-    bool in_vram = false;
-    if (!g_inFrame && vramSpaceFree() > bytes + (768u * 1024u)) {
-        if (C3D_TexInitVRAM(&g_texPool[slot], (u16)tw, (u16)th, fmt)) {
-            void* tmp = linearAlloc(bytes);
-            if (tmp) {
-                memcpy(tmp, tiled_data, bytes);
-                GSPGPU_FlushDataCache(tmp, bytes);
-                C3D_TexUpload(&g_texPool[slot], tmp);
-                linearFree(tmp);
-                in_vram = true;
-            } else {
-                C3D_TexDelete(&g_texPool[slot]);
-            }
-        }
+    if (!C3D_TexInit(&g_texPool[slot], (u16)tw, (u16)th, fmt)) {
+        return 0;
     }
-    if (!in_vram) {
-        if (!C3D_TexInit(&g_texPool[slot], (u16)tw, (u16)th, fmt)) {
-            return 0;
-        }
-        memcpy(g_texPool[slot].data, tiled_data, bytes);
-        GSPGPU_FlushDataCache(g_texPool[slot].data, bytes);
-    }
+    memcpy(g_texPool[slot].data, tiled_data, bytes);
+    GSPGPU_FlushDataCache(g_texPool[slot].data, bytes);
     C3D_TexSetFilter(&g_texPool[slot], GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(
         &g_texPool[slot],
@@ -546,7 +525,6 @@ void bw3ds_frame_sync(void) {
 
 void bw3ds_frame_begin(void) {
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-    g_inFrame = true;
     g_uiBufIdx ^= 1;
     g_uiVertCursor = 0;
     g_uiBatchStartQuad = 0;
@@ -989,7 +967,6 @@ void bw3ds_ui_quad(
 void bw3ds_frame_end(void) {
     bw3ds_ui_flush();
     C3D_FrameEnd(0);
-    g_inFrame = false;
 }
 
 /* ── Framebuffer BMP Dumps (Top 400x240 & Bottom 320x240) ───────────────────── */

@@ -3152,11 +3152,22 @@ fn run_inner() -> Result<()> {
                         }
                         1 => {
                             if let Some(root) = data_root.as_ref() {
-                                let start_level = if autotest {
-                                    "Levels/GV_ZoneA_Start.level"
+                                let autotest_override = if autotest {
+                                    std::fs::read_to_string("sdmc:/blotworx/autotest.flag")
+                                        .ok()
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
                                 } else {
-                                    "Levels/DBC_Start_1st.Level"
+                                    None
                                 };
+                                let start_level_owned = if let Some(ov) = autotest_override {
+                                    ov
+                                } else if autotest {
+                                    "Levels/GV_ZoneA_Start.level".to_string()
+                                } else {
+                                    "Levels/DBC_Start_1st.Level".to_string()
+                                };
+                                let start_level = start_level_owned.as_str();
                                 session = None;
                                 pica.clear_level();
                                 active_level_path = start_level.to_string();
