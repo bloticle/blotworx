@@ -1343,14 +1343,30 @@ impl PicaCache {
         if self.meshes.len() < count {
             self.meshes.resize_with(count, || None);
         }
+        let mut is_dynamic_tail = vec![false; count - start];
+        for (e_idx, ent) in world.entities.iter().enumerate() {
+            let skinned = world.authored_havok.contains(e_idx)
+                || world.havok_actors.contains_key(&e_idx)
+                || ent.model_asset.as_ref().is_some_and(|a| {
+                    world.skins.get(a).is_some_and(|s| !s.is_empty())
+                });
+            if skinned {
+                for di in ent.draws.clone() {
+                    if di >= start && di < count {
+                        is_dynamic_tail[di - start] = true;
+                    }
+                }
+            }
+        }
         let mut freed = 0usize;
         for idx in start..count {
             let draw = &mut world.draws[idx];
             if draw.projected_shadow {
                 continue;
             }
+            let is_dyn = is_dynamic_tail[idx - start];
             let mut meta = self.compute_meta(draw);
-            if meta.tex_handle != 0 {
+            if !is_dyn && meta.tex_handle != 0 {
                 meta.tex_released = true;
                 draw.tex_bytes = None;
                 draw.material_images = empty_imgs.clone();
@@ -1360,6 +1376,9 @@ impl PicaCache {
                 continue;
             }
             self.active_draw_indices.push(idx);
+            if is_dyn {
+                continue;
+            }
             let mut app_mb = 0u32;
             let mut lin_mb = 0u32;
             unsafe { bw3ds_ram_free(&mut app_mb, &mut lin_mb) };
@@ -2113,14 +2132,164 @@ fn sample_mickey_lighting(world: &assets::World, pos: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+fn build_shadow_texture() -> (Arc<Vec<u8>>, u32, u32) {
+    const DIM: usize = 32;
+    let mut rgba = vec![0u8; DIM * DIM * 4];
+    for y in 0..DIM {
+        for x in 0..DIM {
+            let fx = (x as f32 + 0.5) / (DIM as f32) * 2.0 - 1.0;
+            let fy = (y as f32 + 0.5) / (DIM as f32) * 2.0 - 1.0;
+            let r = (fx * fx + fy * fy).sqrt();
+            let a = if r < 1.0 {
+                let fall = (1.0 - r * r).powi(2);
+                (fall * 185.0).clamp(0.0, 255.0) as u8
+            } else {
+                0u8
+            };
+            let off = (y * DIM + x) * 4;
+            rgba[off] = 8;
+            rgba[off + 1] = 10;
+            rgba[off + 2] = 18;
+            rgba[off + 3] = a;
+        }
+    }
+    (Arc::new(rgba), DIM as u32, DIM as u32)
+}
+
+fn append_mickey_drop_shadow(
+    world: &assets::World,
+    player_pos: [f32; 3],
+    shadow_tex: &(Arc<Vec<u8>>, u32, u32),
+    draws: &mut Vec<GpuDrawCommand>,
+) {
+    let origin = [player_pos[0], player_pos[1] + 0.55, player_pos[2]];
+    let (ground_pos, normal, height) = if let Some(hit) = world.collision.ray_hit(origin, [0.0, -1.0, 0.0], 14.0) {
+        let h = (player_pos[1] - hit.position[1]).max(0.0);
+        let n = hit.normal;
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let norm = if nl > 0.1 && n[1] > 0.2 {
+            [n[0] / nl, n[1] / nl, n[2] / nl]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        (hit.position, norm, h)
+    } else {
+        (player_pos, [0.0, 1.0, 0.0], 0.0)
+    };
+    if height > 12.0 {
+        return;
+    }
+    let scale = (1.0 - height * 0.055).clamp(0.38, 1.0);
+    let radius = 0.54 * scale;
+    let alpha = (0.82 * (1.0 - height * 0.075)).clamp(0.18, 0.82);
+    let center = [
+        ground_pos[0] + normal[0] * 0.032,
+        ground_pos[1] + normal[1] * 0.032,
+        ground_pos[2] + normal[2] * 0.032,
+    ];
+    let ref_up = if normal[1].abs() < 0.92 { [0.0f32, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+    let mut tx = ref_up[1] * normal[2] - ref_up[2] * normal[1];
+    let mut ty = ref_up[2] * normal[0] - ref_up[0] * normal[2];
+    let mut tz = ref_up[0] * normal[1] - ref_up[1] * normal[0];
+    let tlen = (tx * tx + ty * ty + tz * tz).sqrt();
+    if tlen < 1e-4 {
+        return;
+    }
+    tx /= tlen;
+    ty /= tlen;
+    tz /= tlen;
+    let bx = normal[1] * tz - normal[2] * ty;
+    let by = normal[2] * tx - normal[0] * tz;
+    let bz = normal[0] * ty - normal[1] * tx;
+    let corners = [
+        (-1.0f32, -1.0f32, 0.0f32, 0.0f32),
+        (1.0, -1.0, 1.0, 0.0),
+        (1.0, 1.0, 1.0, 1.0),
+        (-1.0, 1.0, 0.0, 1.0),
+    ];
+    let mut verts = Vec::with_capacity(48);
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for (cx, cy, u, v) in corners {
+        let px = center[0] + (tx * cx + bx * cy) * radius;
+        let py = center[1] + (ty * cx + by * cy) * radius;
+        let pz = center[2] + (tz * cx + bz * cy) * radius;
+        mn[0] = mn[0].min(px); mn[1] = mn[1].min(py); mn[2] = mn[2].min(pz);
+        mx[0] = mx[0].max(px); mx[1] = mx[1].max(py); mx[2] = mx[2].max(pz);
+        verts.extend_from_slice(&[px, py, pz, normal[0], normal[1], normal[2], u, v, 1.0, 1.0, 1.0, alpha]);
+    }
+    draws.push(GpuDrawCommand {
+        shader_time: None,
+        source_attributes: None,
+        extra_uvs: None,
+        projection_bound: None,
+        projected_shadow: false,
+        skybox: false,
+        force_scene_visible: false,
+        material_registers: None,
+        shader_uv_transforms: None,
+        material_indirect: None,
+        material_images: Arc::new(Vec::new()),
+        baked: true,
+        baked_error: None,
+        preview: None,
+        uv_transform: None,
+        material: None,
+        sampler: viewport3d::TextureSampler {
+            wrap_u: glow::CLAMP_TO_EDGE,
+            wrap_v: glow::CLAMP_TO_EDGE,
+            ..Default::default()
+        },
+        v_data: Arc::new(verts),
+        indices: Arc::new(vec![0, 1, 2, 0, 2, 3]),
+        trans_mat: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.],
+        color: [1.0, 1.0, 1.0, 0.98],
+        tex_bytes: Some(shadow_tex.clone()),
+        aabb_min: mn,
+        aabb_max: mx,
+        light_group: Arc::from(""),
+    });
+}
+
+fn rebuild_character_draw_mask(world: &assets::World, mask: &mut Vec<bool>) {
+    mask.clear();
+    mask.resize(world.draws.len(), false);
+    for (e_idx, ent) in world.entities.iter().enumerate() {
+        let is_char = e_idx == world.player_entity
+            || world.character_physics.contains_key(&e_idx)
+            || world.authored_havok.contains(e_idx)
+            || world.havok_actors.contains_key(&e_idx)
+            || world.actors.contains_key(&e_idx)
+            || ent.components.iter().any(|c| {
+                matches!(
+                    c.class_name.as_str(),
+                    "CharacterMovementComponent"
+                        | "AIComponent"
+                        | "AIStateMachineComponent"
+                        | "ConversationComponent"
+                        | "PlayerComponent"
+                        | "NPCSpawnerComponent"
+                )
+            });
+        if is_char {
+            for di in ent.draws.clone() {
+                if di < mask.len() {
+                    mask[di] = true;
+                }
+            }
+        }
+    }
+}
+
 struct LiveSession {
     world: assets::World,
     /// Tracked draw count to refresh `player_draw_mask` when scenes stream in/out (ZERO draw cloning!).
     cached_draw_count: usize,
-    /// Cached skybox entity indices + player draw lookup mask (avoids scanning 808 entities/frame!)
+    /// Cached skybox entity indices + player/character draw masks (avoids scanning entities/frame!)
     skybox_entities: Vec<usize>,
     cached_entity_count: usize,
     player_draw_mask: Vec<bool>,
+    character_draw_mask: Vec<bool>,
     controller: controller::Controller,
     authored_preview: authored_preview::Preview,
     ear_pose: ears::Pose,
@@ -2140,6 +2309,7 @@ struct LiveSession {
     gpu_preuploaded: bool,
     splats: Vec<SplatDecal>,
     splat_tex: (Arc<Vec<u8>>, u32, u32),
+    shadow_tex: (Arc<Vec<u8>>, u32, u32),
     mickey_light_rgb: [f32; 3],
 }
 
@@ -2176,6 +2346,7 @@ fn load_level_session(
     ui_assets: &ui::UiAssets,
     prev_scores: Option<score_state::InitialState>,
     capture_loading_bmp: bool,
+    cheat_all_abilities: bool,
 ) -> Result<LiveSession> {
     let label = level_display_name(level).to_string();
     unsafe { bw3ds_audio_silence() };
@@ -2242,9 +2413,11 @@ fn load_level_session(
     };
     let _ = world.camera_lens.set_renderer_aspect(400.0 / 240.0);
     world.recover_failed_preview_script(0);
-    // When jumping directly into Mean Street or another mid-game level from Level Select,
-    // unlock Brush/Blast/Spin so Mickey starts with his abilities ready!
-    if is_fresh_level_select && !level.to_ascii_lowercase().contains("dbc_start_1st") {
+    // Unlock all abilities when the Cheats Menu toggle is ON, or when jumping directly into
+    // a mid-game level from Level Select (never force-unlock DBC 1st Start unless cheat is ON).
+    if cheat_all_abilities
+        || (is_fresh_level_select && !level.to_ascii_lowercase().contains("dbc_start_1st"))
+    {
         let _ = world.unlock_all_abilities();
     }
     for diag in &world.report.diagnostics {
@@ -2258,6 +2431,7 @@ fn load_level_session(
     present_loading_frame(ui_assets, &label, "Caching reward palettes...", 0.90, 4.8);
     let _ = world.named_fx.resource_store().palette_scenes();
     let splat_tex = load_or_build_splat_texture(&mut world);
+    let shadow_tex = build_shadow_texture();
 
     present_loading_frame(ui_assets, &label, "Preparing Mickey & camera...", 0.97, 5.8);
     let ear_pose = ears::Pose::new(&world.player_animations.rig.bones)?;
@@ -2283,6 +2457,8 @@ fn load_level_session(
             player_draw_mask[pi] = true;
         }
     }
+    let mut character_draw_mask = Vec::new();
+    rebuild_character_draw_mask(&world, &mut character_draw_mask);
 
     if let Ok(mut guard) = LOADING_ASSETS.lock() {
         *guard = None;
@@ -2294,6 +2470,7 @@ fn load_level_session(
         skybox_entities,
         cached_entity_count,
         player_draw_mask,
+        character_draw_mask,
         controller,
         authored_preview,
         ear_pose,
@@ -2313,6 +2490,7 @@ fn load_level_session(
         gpu_preuploaded: false,
         splats: Vec::with_capacity(48),
         splat_tex,
+        shadow_tex,
         mickey_light_rgb: [1.0, 1.0, 1.0],
     })
 }
@@ -2352,6 +2530,7 @@ enum AppScreen {
     MissingData,
     LevelSelect { from_pause: bool },
     Options { from_pause: bool },
+    Cheats { from_pause: bool },
     Gameplay,
     Pause,
 }
@@ -2594,9 +2773,10 @@ fn run_inner() -> Result<()> {
     let mut level_cursor: usize = 0;
     let mut level_scroll: usize = 0;
     let mut opt_cursor: usize = 0;
+    let mut cheats_cursor: usize = 0;
     let mut prev_touching = false;
     let mut anim_time = 0.0f32;
-    let mut active_level_path = String::from("Levels/GV_ZoneA_Start.level");
+    let mut active_level_path = String::from("Levels/DBC_Start_1st.Level");
 
     // Optional automated verification harness (active ONLY when sdmc:/blotworx/autotest.flag exists!)
     let autotest = Path::new("sdmc:/blotworx/autotest.flag").is_file();
@@ -2754,6 +2934,7 @@ fn run_inner() -> Result<()> {
                                     &ui_assets,
                                     Some(scores),
                                     autotest,
+                                    options.cheat_all_abilities,
                                 )?);
                                 last_bottom_hud_sig = u64::MAX;
                                 screen = AppScreen::Gameplay;
@@ -2766,7 +2947,11 @@ fn run_inner() -> Result<()> {
                         }
                         1 => {
                             if let Some(root) = data_root.as_ref() {
-                                let start_level = "Levels/GV_ZoneA_Start.level";
+                                let start_level = if autotest {
+                                    "Levels/GV_ZoneA_Start.level"
+                                } else {
+                                    "Levels/DBC_Start_1st.Level"
+                                };
                                 session = None;
                                 pica.clear_level();
                                 active_level_path = start_level.to_string();
@@ -2777,6 +2962,7 @@ fn run_inner() -> Result<()> {
                                     &ui_assets,
                                     None,
                                     autotest,
+                                    options.cheat_all_abilities,
                                 )?);
                                 if let Some(s) = &session {
                                     perf_log_line(&format!(
@@ -2901,6 +3087,7 @@ fn run_inner() -> Result<()> {
                             &ui_assets,
                             prev_scores,
                             false,
+                            options.cheat_all_abilities,
                         )?);
                         last_bottom_hud_sig = u64::MAX;
                         screen = AppScreen::Gameplay;
@@ -2923,18 +3110,18 @@ fn run_inner() -> Result<()> {
                 if (inp.k_down & KEY_DUP) != 0 && opt_cursor > 0 {
                     opt_cursor -= 1;
                 }
-                if (inp.k_down & KEY_DDOWN) != 0 && opt_cursor < 5 {
+                if (inp.k_down & KEY_DDOWN) != 0 && opt_cursor < 6 {
                     opt_cursor += 1;
                 }
                 if (inp.k_down & (KEY_A | KEY_DLEFT | KEY_DRIGHT)) != 0 {
-                    if opt_cursor == 5 {
+                    if opt_cursor == 6 {
                         go_back = true;
                     } else {
                         toggle_row = Some(opt_cursor);
                     }
                 }
                 if touch_tap {
-                    for row in 0..5 {
+                    for row in 0..6 {
                         if ui::options_row_rect(row).contains(tx, ty) {
                             opt_cursor = row;
                             toggle_row = Some(row);
@@ -2965,6 +3152,11 @@ fn run_inner() -> Result<()> {
                             };
                         }
                         4 => options.show_fps = !options.show_fps,
+                        5 => {
+                            cheats_cursor = 0;
+                            screen = AppScreen::Cheats { from_pause };
+                            continue;
+                        }
                         _ => {}
                     }
                 }
@@ -2974,6 +3166,65 @@ fn run_inner() -> Result<()> {
                 }
                 unsafe { bw3ds_frame_begin() };
                 ui::render_options(&ui_assets, &options, opt_cursor);
+                unsafe { bw3ds_frame_end() };
+                last_tick = unsafe { bw3ds_system_tick() };
+                continue;
+            }
+            AppScreen::Cheats { from_pause } => {
+                let mut toggle_row: Option<usize> = None;
+                let mut go_back = (inp.k_down & KEY_B) != 0;
+                if (inp.k_down & KEY_DUP) != 0 && cheats_cursor > 0 {
+                    cheats_cursor -= 1;
+                }
+                if (inp.k_down & KEY_DDOWN) != 0 && cheats_cursor < 3 {
+                    cheats_cursor += 1;
+                }
+                if (inp.k_down & (KEY_A | KEY_DLEFT | KEY_DRIGHT)) != 0 {
+                    if cheats_cursor == 3 {
+                        go_back = true;
+                    } else {
+                        toggle_row = Some(cheats_cursor);
+                    }
+                }
+                if touch_tap {
+                    for row in 0..3 {
+                        if ui::cheats_row_rect(row).contains(tx, ty) {
+                            cheats_cursor = row;
+                            toggle_row = Some(row);
+                        }
+                    }
+                    if ui::cheats_back_rect().contains(tx, ty) {
+                        go_back = true;
+                    }
+                }
+                if let Some(row) = toggle_row {
+                    match row {
+                        0 => {
+                            options.cheat_all_abilities = !options.cheat_all_abilities;
+                            if options.cheat_all_abilities {
+                                if let Some(s) = session.as_mut() {
+                                    let _ = s.world.unlock_all_abilities();
+                                }
+                            }
+                        }
+                        1 => {
+                            options.cheat_infinite_ink = !options.cheat_infinite_ink;
+                            if let Some(s) = session.as_mut() {
+                                s.world.ammo.policy.infinite = options.cheat_infinite_ink;
+                            }
+                        }
+                        2 => {
+                            options.cheat_god_mode = !options.cheat_god_mode;
+                        }
+                        _ => {}
+                    }
+                }
+                if go_back {
+                    screen = AppScreen::Options { from_pause };
+                    continue;
+                }
+                unsafe { bw3ds_frame_begin() };
+                ui::render_cheats(&ui_assets, &options, cheats_cursor);
                 unsafe { bw3ds_frame_end() };
                 last_tick = unsafe { bw3ds_system_tick() };
                 continue;
@@ -3036,6 +3287,7 @@ fn run_inner() -> Result<()> {
                                 &ui_assets,
                                 None,
                                 false,
+                                options.cheat_all_abilities,
                             )?);
                             if let Some(s) = &session {
                                 perf_log_line(&format!(
@@ -3076,6 +3328,7 @@ fn run_inner() -> Result<()> {
                                     &ui_assets,
                                     None,
                                     false,
+                                    options.cheat_all_abilities,
                                 )?);
                                 last_bottom_hud_sig = u64::MAX;
                                 screen = AppScreen::Gameplay;
@@ -3218,6 +3471,7 @@ fn run_inner() -> Result<()> {
                     &ui_assets,
                     Some(scores),
                     false,
+                    options.cheat_all_abilities,
                 )?);
                 last_bottom_hud_sig = u64::MAX;
                 hud_counter = 0;
@@ -3304,6 +3558,7 @@ fn run_inner() -> Result<()> {
             skybox_entities,
             cached_entity_count,
             player_draw_mask,
+            character_draw_mask,
             controller,
             authored_preview,
             ear_pose,
@@ -3323,8 +3578,22 @@ fn run_inner() -> Result<()> {
             gpu_preuploaded,
             splats,
             splat_tex,
+            shadow_tex,
             mickey_light_rgb,
         } = sess;
+
+        // Enforce active Cheats Menu toggles seamlessly every frame
+        world.ammo.policy.infinite = options.cheat_infinite_ink;
+        if options.cheat_god_mode {
+            if let Some(authored) = world.authored_health.get(&world.player_entity) {
+                let max_hp = authored.health;
+                if let Some(rt) = world.runtime_health.get_mut(&world.player_entity) {
+                    if rt.health < max_hp {
+                        rt.health = max_hp;
+                    }
+                }
+            }
+        }
 
         if !*gpu_preuploaded {
             pica.preupload_and_free_static_cpu(world);
@@ -3875,6 +4144,7 @@ fn run_inner() -> Result<()> {
             // Streamed new zone (e.g. GV airlock -> Zone B): immediately move static draws to GPU & free CPU RAM!
             pica.preupload_streamed_tail(world);
         }
+        let mut masks_dirty = false;
         if orig_draw_count != *cached_draw_count {
             *cached_draw_count = orig_draw_count;
             player_draw_mask.clear();
@@ -3884,6 +4154,7 @@ fn run_inner() -> Result<()> {
                     player_draw_mask[pi] = true;
                 }
             }
+            masks_dirty = true;
         }
         if world.entities.len() != *cached_entity_count {
             skybox_entities.clear();
@@ -3893,6 +4164,10 @@ fn run_inner() -> Result<()> {
                 }
             }
             *cached_entity_count = world.entities.len();
+            masks_dirty = true;
+        }
+        if masks_dirty {
+            rebuild_character_draw_mask(world, character_draw_mask);
         }
         // Take ownership of world.draws in-place for this frame (ZERO cloning -> saves 10-15 MiB on Mean Street!)
         let mut owned_draws = std::mem::take(&mut world.draws);
@@ -4012,6 +4287,9 @@ fn run_inner() -> Result<()> {
             let _ = drip.ribbon.append(billboard_right, billboard_up, frame_draws);
         }
         append_splat_draws(splats, splat_tex, frame_draws);
+        if !world.hidden_entities.contains(&world.player_entity) {
+            append_mickey_drop_shadow(world, controller.player.position, shadow_tex, frame_draws);
+        }
         // Save base trans_mats for animated actors/models before apply_model_geometry mutates them in-place
         // (avoids cloning 1700+ GpuDrawCommands while preventing cumulative delta multiplication!).
         let mut anim_saved_mats: Vec<(usize, [f32; 16])> = Vec::with_capacity(64);
@@ -4130,6 +4408,7 @@ fn run_inner() -> Result<()> {
 
             let is_player_mesh = player_draw_mask.get(idx).copied().unwrap_or(false)
                 || (idx >= orig_draw_count && idx < transient_brush_end);
+            let is_character_mesh = character_draw_mask.get(idx).copied().unwrap_or(false);
             let is_transient = idx >= orig_draw_count;
             let is_player = is_transient || is_player_mesh;
             let meta = if idx < orig_draw_count {
@@ -4155,6 +4434,7 @@ fn run_inner() -> Result<()> {
                     || (draw.trans_mat[14] - meta.cached_pos[2]).abs() > 1e-4);
 
             // Reject by cheap sphere distance & frustum BEFORE HashSet lookups!
+            // Characters / NPCs / Gremlins / enemies are NEVER distance-culled so scripts & cutscenes never break!
             let mut draw_dist_sq = 0.0f32;
             if !draw.skybox && !is_player {
                 let (w_center, w_radius) = if !moved {
@@ -4167,22 +4447,24 @@ fn run_inner() -> Result<()> {
                     let dy = w_center[1] - eye[1];
                     let dz = w_center[2] - eye[2];
                     draw_dist_sq = dx * dx + dy * dy + dz * dz;
-                    // Generous building/street draw distances with lean micro-clutter culling
-                    let max_d = if w_radius >= 8.0 {
-                        w_radius + 95.0 * lod_scale
-                    } else if w_radius >= 2.0 {
-                        w_radius + 42.0 * lod_scale
-                    } else if w_radius >= 0.8 {
-                        w_radius + 22.0 * lod_scale
-                    } else if w_radius >= 0.3 {
-                        w_radius + 14.0 * lod_scale
-                    } else {
-                        w_radius + 10.0 * lod_scale
-                    };
-                    if draw_dist_sq > max_d * max_d {
-                        continue;
+                    if !is_character_mesh {
+                        // Generous draw distances to avoid jarring close-up prop pop-in
+                        let max_d = if w_radius >= 8.0 {
+                            w_radius + 115.0 * lod_scale
+                        } else if w_radius >= 2.0 {
+                            w_radius + 68.0 * lod_scale
+                        } else if w_radius >= 0.8 {
+                            w_radius + 44.0 * lod_scale
+                        } else if w_radius >= 0.3 {
+                            w_radius + 28.0 * lod_scale
+                        } else {
+                            w_radius + 20.0 * lod_scale
+                        };
+                        if draw_dist_sq > max_d * max_d {
+                            continue;
+                        }
                     }
-                    if !frustum.contains_sphere(w_center, w_radius + 0.4) {
+                    if !frustum.contains_sphere(w_center, w_radius + 0.6) {
                         continue;
                     }
                 }

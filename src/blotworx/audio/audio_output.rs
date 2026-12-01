@@ -38,9 +38,9 @@ const QUEUED_BLOCKS: usize = 20;
 #[cfg(target_os = "horizon")]
 const RATE: u32 = 11_025;
 #[cfg(target_os = "horizon")]
-const FRAMES: usize = 368; // ~33.4ms stereo block (= 1 frame @ 30 FPS) -> 4 blocks = 133ms glitch-free ring!
+const FRAMES: usize = 368; // ~33.4ms stereo block (= 1 frame @ 30 FPS) -> 6 blocks = 200ms glitch-free ring!
 #[cfg(target_os = "horizon")]
-const QUEUED_BLOCKS: usize = 4;
+const QUEUED_BLOCKS: usize = 6;
 
 struct Source {
     samples: Arc<[i16]>,
@@ -218,9 +218,9 @@ impl HorizonMixer {
                 apply_parameters(&mut source, [])?;
                 // Skip per-sample IIR low-pass filter on 3DS ARM11 for 30 FPS budget
                 source.filter = None;
-                // Cap simultaneous 3DS voices to 8 so all 4 interactive Wwise music stems + SFX play
-                // cleanly without ever cutting off music or SFX! Evict silent voices first, then oldest SFX.
-                if self.sources.len() >= 8 {
+                // Cap simultaneous 3DS voices to 12 so 4-stem Wwise music + ambient + SFX play
+                // cleanly without evicting music or sound effects! Evict silent voices first, then oldest SFX.
+                if self.sources.len() >= 12 {
                     let idx = self
                         .sources
                         .iter()
@@ -276,7 +276,8 @@ impl HorizonMixer {
                 state.finished.store(true, Ordering::Release);
             }
         }
-        let max_per_frame = if self.queued.is_empty() { 2 } else { 1 };
+        // Refill up to 4 blocks per frame when low so audio NEVER starves or cuts out even during 15-20 FPS dips!
+        let max_per_frame = if self.queued.len() < 3 { 4 } else { 2 };
         let mut submitted_this_frame = 0usize;
         while self.queued.len() < QUEUED_BLOCKS
             && submitted_this_frame < max_per_frame

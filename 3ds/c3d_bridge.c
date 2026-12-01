@@ -92,7 +92,7 @@ static uint32_t          g_uiBatchQuads = 0;
 static uint32_t          g_uiBatchTex = 0;
 
 /* Dual Hardware Audio State (NDSP when dspfirm.cdc exists, automatic CSND fallback otherwise!) */
-#define CSND_RING_FRAMES  4096u
+#define CSND_RING_FRAMES  8192u
 #define CSND_RING_MASK    (CSND_RING_FRAMES - 1u)
 static int               g_audioBackend = 0; /* 0=none, 1=NDSP, 2=CSND */
 static bool              g_ndspReady = false;
@@ -920,7 +920,7 @@ int bw3ds_audio_init(uint32_t sample_rate) {
 
         g_csndRate = sample_rate > 0 ? sample_rate : 16000;
         g_csndStartTick = svcGetSystemTick();
-        g_csndWriteFrame = 512;
+        g_csndWriteFrame = 768;
         g_csndNextSlot = 0;
 
         u32 flags = SOUND_REPEAT | SOUND_FORMAT_16BIT;
@@ -996,8 +996,8 @@ int bw3ds_audio_submit(const int16_t* stereo_pcm, uint32_t frames) {
 
     if (g_audioBackend == 2 && g_csndRingL && g_csndRingR) {
         uint64_t play = csnd_playhead_frame();
-        if (g_csndWriteFrame < play + 128 || g_csndWriteFrame > play + (CSND_RING_FRAMES - 512)) {
-            g_csndWriteFrame = play + 512;
+        if (g_csndWriteFrame < play + 192 || g_csndWriteFrame > play + (CSND_RING_FRAMES - 768)) {
+            g_csndWriteFrame = play + 768;
         }
         for (uint32_t i = 0; i < frames; ++i) {
             uint32_t idx = (uint32_t)((g_csndWriteFrame + i) & CSND_RING_MASK);

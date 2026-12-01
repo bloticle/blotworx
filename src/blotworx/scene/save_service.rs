@@ -400,32 +400,49 @@ pub fn default_directory() -> Result<PathBuf> {
 /// previous committed file. A failed write never truncates the committed save.
 fn write_slot(root: &Path, selected: usize, bytes: &[u8]) -> Result<()> {
     let destination = root.join(format!("save{selected}.dat"));
-    let temporary = root.join(format!(".save{selected}.{}.tmp", std::process::id()));
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .with_context(|| format!("Create temporary checkpoint {}", temporary.display()))?;
-    struct Temporary(PathBuf);
-    impl Drop for Temporary {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    #[cfg(target_os = "horizon")]
+    {
+        // libctru SDMC FAT32 does not implement fchmod (std::fs::copy -> os error 88)
+        // or atomic rename-over-existing-file. Use direct read/write backup + commit
+        // so Lua SaveCheckpoint() never aborts airlock/level scripts on 3DS!
+        if destination.exists() {
+            if let Ok(prev) = std::fs::read(&destination) {
+                let backup = root.join(format!("save{selected}.dat.bak"));
+                let _ = std::fs::write(&backup, &prev);
+            }
         }
+        std::fs::write(&destination, bytes).context("Commit Blotworx checkpoint")?;
+        return Ok(());
     }
-    let _cleanup = Temporary(temporary.clone());
-    // Declare the handle after its guard so errors close it before cleanup,
-    // including on hosts that forbid deleting an open file.
-    let mut file = file;
-    file.write_all(bytes)
-        .context("Write checkpoint allocation")?;
-    file.sync_all().context("Sync checkpoint allocation")?;
-    drop(file);
-    if destination.exists() {
-        let backup = root.join(format!("save{selected}.dat.bak"));
-        std::fs::copy(&destination, &backup).context("Preserve previous Blotworx checkpoint")?;
+    #[cfg(not(target_os = "horizon"))]
+    {
+        let temporary = root.join(format!(".save{selected}.{}.tmp", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .with_context(|| format!("Create temporary checkpoint {}", temporary.display()))?;
+        struct Temporary(PathBuf);
+        impl Drop for Temporary {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Temporary(temporary.clone());
+        // Declare the handle after its guard so errors close it before cleanup,
+        // including on hosts that forbid deleting an open file.
+        let mut file = file;
+        file.write_all(bytes)
+            .context("Write checkpoint allocation")?;
+        file.sync_all().context("Sync checkpoint allocation")?;
+        drop(file);
+        if destination.exists() {
+            let backup = root.join(format!("save{selected}.dat.bak"));
+            std::fs::copy(&destination, &backup).context("Preserve previous Blotworx checkpoint")?;
+        }
+        std::fs::rename(&temporary, &destination).context("Commit Blotworx checkpoint")?;
+        Ok(())
     }
-    std::fs::rename(&temporary, &destination).context("Commit Blotworx checkpoint")?;
-    Ok(())
 }
 
 #[cfg(test)]

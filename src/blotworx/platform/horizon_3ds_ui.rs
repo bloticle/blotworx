@@ -111,6 +111,9 @@ pub struct UserOptions {
     pub quality: LodQuality,
     pub audio_level: i32, // 0, 5, 10
     pub show_fps: bool,
+    pub cheat_all_abilities: bool,
+    pub cheat_infinite_ink: bool,
+    pub cheat_god_mode: bool,
 }
 
 impl Default for UserOptions {
@@ -121,6 +124,9 @@ impl Default for UserOptions {
             quality: LodQuality::Performance,
             audio_level: 10,
             show_fps: true,
+            cheat_all_abilities: false,
+            cheat_infinite_ink: false,
+            cheat_god_mode: false,
         }
     }
 }
@@ -759,10 +765,10 @@ pub fn render_level_select(
 }
 
 pub fn options_row_rect(row: usize) -> UiRect {
-    UiRect::new(18.0, 42.0 + (row as f32) * 30.0, 284.0, 26.0)
+    UiRect::new(18.0, 38.0 + (row as f32) * 26.0, 284.0, 23.0)
 }
 pub fn options_back_rect() -> UiRect {
-    UiRect::new(80.0, 198.0, 160.0, 28.0)
+    UiRect::new(80.0, 198.0, 160.0, 26.0)
 }
 
 pub fn render_options(assets: &UiAssets, opts: &UserOptions, selected: usize) {
@@ -776,15 +782,16 @@ pub fn render_options(assets: &UiAssets, opts: &UserOptions, selected: usize) {
         2 => "Controls draw-distance LOD preset. Perf locks 30 FPS on 3DS hardware.",
         3 => "Sets master NDSP music & sound effects volume level (Mute / 50% / 100%).",
         4 => "Shows live FPS counter in the top-right corner and bottom HUD bar.",
+        5 => "Open the Cheats Menu to enable All Abilities, Infinite Paint/Thinner, or Invincibility.",
         _ => "Return to the previous menu and apply settings immediately.",
     };
     draw_wrapped_text(assets, 54.0, 96.0, 38, 4, desc, COL_TEXT_INK);
-    draw_text_centered(assets, 200.0, 174.0, "[A] Toggle / Cycle   [B] Back", 1.0, 0x4A3A24FF);
+    draw_text_centered(assets, 200.0, 174.0, "[A] Toggle / Open   [B] Back", 1.0, 0x4A3A24FF);
     flush();
 
     begin_bottom(true, COL_BG_DARK);
     draw_panel(UiRect::new(8.0, 8.0, 304.0, 224.0), COL_PANEL_DEEP, COL_BORDER_GOLD);
-    draw_text_centered(assets, 160.0, 18.0, "OPTIONS", 1.3, COL_TEXT_GOLD);
+    draw_text_centered(assets, 160.0, 16.0, "OPTIONS", 1.25, COL_TEXT_GOLD);
 
     let d3d_str = if opts.depth_3d_scale < 0.1 {
         "Off"
@@ -800,17 +807,56 @@ pub fn render_options(assets: &UiAssets, opts: &UserOptions, selected: usize) {
     } else {
         "100%"
     };
+    let cheats_active = opts.cheat_all_abilities || opts.cheat_infinite_ink || opts.cheat_god_mode;
     let rows = [
         format!("3D Depth Scale:  {d3d_str}"),
         format!("Invert Camera Y: {}", if opts.invert_cam_y { "On" } else { "Off" }),
         format!("Quality / LOD:   {}", opts.quality.label()),
         format!("Audio Volume:    {aud_str}"),
         format!("Show FPS Badge:  {}", if opts.show_fps { "On" } else { "Off" }),
+        format!("Cheats Menu   {}", if cheats_active { "[ACTIVE] >" } else { ">" }),
     ];
     for (i, text) in rows.iter().enumerate() {
         draw_button(assets, options_row_rect(i), text, selected == i, true);
     }
-    draw_button(assets, options_back_rect(), "Done / Back [B]", selected == 5, true);
+    draw_button(assets, options_back_rect(), "Done / Back [B]", selected == 6, true);
+    flush();
+}
+
+pub fn cheats_row_rect(row: usize) -> UiRect {
+    UiRect::new(18.0, 48.0 + (row as f32) * 34.0, 284.0, 28.0)
+}
+pub fn cheats_back_rect() -> UiRect {
+    UiRect::new(80.0, 192.0, 160.0, 28.0)
+}
+
+pub fn render_cheats(assets: &UiAssets, opts: &UserOptions, selected: usize) {
+    begin_top_left(true, COL_BG_DARK);
+    draw_parchment_card(UiRect::new(36.0, 42.0, 328.0, 156.0));
+    draw_text_centered(assets, 200.0, 58.0, "CHEATS MENU", 1.5, 0x7A4E16FF);
+    fill_rect(68.0, 78.0, 264.0, 1.5, COL_BORDER_GOLD);
+    let desc = match selected {
+        0 => "Immediately unlocks Mickey's Magic Brush (Paint & Thinner), Blast, Spin Attack, and Sketches in any level.",
+        1 => "Keeps Mickey's Paint and Thinner reservoirs refilled continuously during gameplay.",
+        2 => "Keeps Mickey's Health Hearts full so thinner pools and enemy hits cannot defeat you.",
+        _ => "Return to the Options menu.",
+    };
+    draw_wrapped_text(assets, 54.0, 96.0, 38, 4, desc, COL_TEXT_INK);
+    draw_text_centered(assets, 200.0, 174.0, "[A] Toggle Cheat   [B] Back", 1.0, 0x4A3A24FF);
+    flush();
+
+    begin_bottom(true, COL_BG_DARK);
+    draw_panel(UiRect::new(8.0, 8.0, 304.0, 224.0), COL_PANEL_DEEP, COL_BORDER_GOLD);
+    draw_text_centered(assets, 160.0, 18.0, "CHEATS", 1.3, COL_TEXT_GOLD);
+    let rows = [
+        format!("Enable All Abilities: {}", if opts.cheat_all_abilities { "ON" } else { "OFF" }),
+        format!("Infinite Paint/Thin:  {}", if opts.cheat_infinite_ink { "ON" } else { "OFF" }),
+        format!("Invincible Health:    {}", if opts.cheat_god_mode { "ON" } else { "OFF" }),
+    ];
+    for (i, text) in rows.iter().enumerate() {
+        draw_button(assets, cheats_row_rect(i), text, selected == i, true);
+    }
+    draw_button(assets, cheats_back_rect(), "Back to Options [B]", selected == 3, true);
     flush();
 }
 

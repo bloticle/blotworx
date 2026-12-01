@@ -796,13 +796,7 @@ impl World {
                 .find(|(p, _)| p.eq_ignore_ascii_case("Palettes/_Dynamic.bin"))
                 .map(|(_, s)| s)
         });
-        #[cfg(not(target_os = "horizon"))]
         let sources = material_preview::native_sources(ctx, &files);
-        #[cfg(target_os = "horizon")]
-        let sources = {
-            let _ = ctx;
-            Default::default()
-        };
         let mut batch = scene_import::Batch::default();
         batch.external_player_name=Some(self.entities[self.player_entity].name.clone());
         batch.textures = std::mem::take(&mut self.texture_cache);
@@ -858,7 +852,17 @@ impl World {
             })
         });
         let shaders = if needs_paint {
-            super::super::sketch_render::Shaders::load(files, &self.runtime_settings)?
+            #[cfg(target_os = "horizon")]
+            {
+                // On 3DS, streamed airlock zones omit the 40MB r3mt.pak to avoid OOM;
+                // native PICA200 rendering handles Paint/Thinner/Toon shading without Wii TEV programs.
+                super::super::sketch_render::Shaders::load(files, &self.runtime_settings)
+                    .unwrap_or_default()
+            }
+            #[cfg(not(target_os = "horizon"))]
+            {
+                super::super::sketch_render::Shaders::load(files, &self.runtime_settings)?
+            }
         } else {
             super::super::sketch_render::Shaders::default()
         };

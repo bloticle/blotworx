@@ -1322,10 +1322,9 @@ impl Runtime {
                 let dy = runtime.transform[13] - player_pos[1];
                 let dz = runtime.transform[14] - player_pos[2];
                 let dist_sq = dx * dx + dy * dy + dz * dz;
-                // Smooth locked 15 Hz for nearby NPCs (<=6u), 5 Hz at 6..10u, skip >10u
-                if dist_sq > 10.0 * 10.0 {
-                    true
-                } else if dist_sq > 6.0 * 6.0 {
+                // Keep all characters animating smoothly (15 Hz nearby <=8u, 5 Hz distant >8u)
+                // so distant characters never freeze or stall cutscene/script sequences!
+                if dist_sq > 8.0 * 8.0 {
                     ((frame_parity as usize + entity) % 6) != 3
                 } else {
                     ((frame_parity as usize + entity) & 1) != 0
